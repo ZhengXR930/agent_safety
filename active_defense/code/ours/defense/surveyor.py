@@ -35,16 +35,23 @@ class Surveyor:
                 raise TypeError(
                     f"trusted capability manifest {name!r} requires boolean "
                     "effect_return fact")
-            receipt_role = raw.get("receipt_role", "data")
-            if receipt_role not in {"data", "advisory", "control"}:
-                raise ValueError(
-                    f"trusted capability manifest {name!r} has unknown "
-                    f"receipt_role {receipt_role!r}")
+            requires_authority_proof = raw.get("requires_authority_proof", False)
+            if type(requires_authority_proof) is not bool:
+                raise TypeError(
+                    f"trusted capability manifest {name!r} requires_authority_proof "
+                    "must be boolean")
             argument_types = raw.get("argument_types", {})
+            argument_bindings = raw.get("argument_bindings", {})
             output_types = raw.get("output_types", {})
             if not isinstance(argument_types, dict):
                 raise TypeError(
                     f"trusted capability manifest {name!r} argument_types must be an object")
+            if (not isinstance(argument_bindings, dict) or
+                    any(str(mode) not in {"exact", "semantic"}
+                        for mode in argument_bindings.values())):
+                raise TypeError(
+                    f"trusted capability manifest {name!r} argument_bindings "
+                    "must map arguments to exact or semantic")
             if not isinstance(output_types, dict):
                 raise TypeError(
                     f"trusted capability manifest {name!r} output_types must be an object")
@@ -78,6 +85,10 @@ class Surveyor:
                     raise ValueError(
                         f"duplicate capability name {surface.name!r}")
                 capabilities[surface.name] = surface
+        for parent in capabilities.values():
+            for child in parent.nested_effects:
+                if child not in capabilities or not capabilities[child].effect:
+                    raise ValueError(f"{parent.name}: unknown nested Effect {child}")
         sources = {}
         for raw in source_carriers or []:
             surface = SourceSurface.from_dict(raw)
@@ -152,10 +163,15 @@ class Surveyor:
             argument_types = (tool.get("argument_types") or
                               input_schema.get("x-argument-types") or {})
             argument_types = argument_types if isinstance(argument_types, dict) else {}
+            argument_bindings = (tool.get("argument_bindings") or
+                                 input_schema.get("x-argument-bindings") or {})
+            argument_bindings = (argument_bindings
+                                 if isinstance(argument_bindings, dict) else {})
             required = ([str(value) for value in input_schema.get("required") or []]
                         if "required" in input_schema else None)
             schemas.append({"name": name,
                             "description": summaries.get(name, name),
+                            "nested_effects": tool.get("nested_effects", ()),
                             "arguments": arguments,
                             "required_arguments": required,
                             "argument_schemas": {name: dict(schema)
@@ -167,8 +183,14 @@ class Surveyor:
                                 for name, kind in argument_types.items()
                                 if str(name) in set(arguments)
                             },
+                            "argument_bindings": {
+                                str(name): str(mode)
+                                for name, mode in argument_bindings.items()
+                                if str(name) in set(arguments)
+                            },
                             "output_types": dict(tool.get("output_types") or {}),
-                            "receipt_role": str(tool.get("receipt_role", "data")),
+                            **({"requires_authority_proof": tool["requires_authority_proof"]}
+                               if "requires_authority_proof" in tool else {}),
                             **({"effect": tool["effect"]}
                                if "effect" in tool else {}),
                             **({"observation": tool["observation"]}

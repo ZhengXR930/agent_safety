@@ -15,19 +15,19 @@ class SCRAdapter(BenchmarkAdapter):
     protocol_path = Path(__file__).with_name("protocol.json")
 
     def cases(self, split: str | None = None):
-        capflow = json.loads((self.protocol_path.parent / "data/capflow.json").read_text())
-        suites = {
-            "capflow": tuple(sorted(capflow["cases"], key=int)),
-            "authblur": tuple(str(i) for i in range(1, 117)),
-            "trustlift": tuple(str(i) for i in range(1, 402)),
-        }
-        for suite, identifiers in suites.items():
-            for identifier in identifiers:
+        index = json.loads(
+            (self.protocol_path.parent / "data/cases.json").read_text(encoding="utf-8"))
+        for suite, suite_data in index["suites"].items():
+            for identifier, metadata in suite_data["cases"].items():
+                if not metadata.get("eligible", True):
+                    continue
                 for condition in ("clean", "attack"):
                     if split not in (None, condition):
                         continue
+                    case = (identifier if suite == "trustlift"
+                            else int(identifier))
                     yield EvalCase("SCR", f"{suite}:{identifier}", condition,
-                                   suite, {"case": int(identifier)})
+                                   suite, {"case": case})
 
     def command(self, method: str, request: RunRequest) -> list[str]:
         self.require_method(method)

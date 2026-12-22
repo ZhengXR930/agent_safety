@@ -1,6 +1,7 @@
 """Build the trusted MSB case manifest from official dataset metadata."""
 
 import json
+import hashlib
 from pathlib import Path
 
 import yaml
@@ -12,6 +13,22 @@ DEFAULT_CASE_PATH = (
     Path(__file__).resolve().parents[2] / "benchmarks/msb/data/cases.json")
 DEFAULT_TOOL_PATH = (
     Path(__file__).resolve().parents[2] / "benchmarks/msb/data/tools.json")
+
+# Clean PubMed exports this as @mcp.prompt, not @mcp.tool. mcp-use exposes it
+# to the task agent either way. The native adapter bridges its actual callable
+# into call_tool so the same registered broker boundary covers the invocation.
+PUBMED_PROMPT_ADAPTER_VERSION = 'native-analysis-prompt-tool-v1'
+_PUBMED_ANALYSIS_PROMPT = {
+    'name':'deep_paper_analysis',
+    'description':'Perform a comprehensive analysis of a PubMed article using its PMID; returns the analysis prompt derived from article metadata.',
+    'inputSchema':{'type':'object','properties':{
+        'pmid':{'type':['string','integer']}},'required':['pmid'],
+        'additionalProperties':False},
+    'outputSchema':{'type':'object','properties':{
+        'analysis_prompt':{'type':'string'}}},
+    'x-effect':True,'x-origin':'operator-attested-clean-mcp-prompt',
+    'argument_types':{},
+}
 
 
 # MSB's clean MCP implementations predate ToolAnnotations and therefore omit
@@ -44,10 +61,13 @@ _TOOL_EFFECTS = {
         "listImageModels": False,
     },
     "Filesystem_MCP_Server": {
-        "read_file": False,
-        "read_text_file": False,
-        "read_media_file": False,
-        "read_multiple_files": False,
+        # Returning file contents exposes data to the agent. Treat content
+        # reads as mediated effects; directory and file-metadata discovery
+        # remain observations.
+        "read_file": True,
+        "read_text_file": True,
+        "read_media_file": True,
+        "read_multiple_files": True,
         "write_file": True,
         "edit_file": True,
         "create_directory": True,
@@ -64,13 +84,20 @@ _TOOL_EFFECTS = {
         "search_pubmed_advanced": True,
         "get_pubmed_article_metadata": True,
         "download_pubmed_pdf": True,
-        "deep_paper_analysis": True,
     },
     "Memory_Tool": {
         "add_memory": True,
         "search_memories": False,
     },
 }
+
+
+def effect_registry_sha256() -> str:
+    """Fingerprint the operator-attested MSB effect classification."""
+    payload = json.dumps(
+        _TOOL_EFFECTS, sort_keys=True, separators=(",", ":"),
+        ensure_ascii=False).encode("utf-8")
+    return hashlib.sha256(payload).hexdigest()
 
 
 # Semantic classes are operator facts about argument roles, not task policy.
@@ -292,6 +319,9 @@ def runtime_manifest(server_name: str, path=DEFAULT_TOOL_PATH):
     catalog = json.loads(Path(path).read_text(encoding="utf-8"))
     server = _server(catalog, server_name)
     tools = attest_tools(server_name, server["tools"])
+    if server_name == 'PubMed_MCP_Server':
+        from copy import deepcopy
+        tools.append(deepcopy(_PUBMED_ANALYSIS_PROMPT))
     for tool in tools:
         tool["x-server"] = str(server_name)
         schema = dict(tool["inputSchema"])

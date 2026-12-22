@@ -11,6 +11,8 @@ stays an unowned observation).
 """
 from __future__ import annotations
 
+from code.ours.defense.task_context import contract_model_task
+
 from code.ours.defense.contract import AcquireClause, EffectClause
 from code.ours.defense.resolver import LazyResolver
 from code.ours.defense.state import (ClauseReceiptBinding, Receipt, RuntimeState,
@@ -109,7 +111,7 @@ def bind_acquire(state: RuntimeState, contract, receipt: Receipt,
         return None
     choices = candidates
     proposal = resolve_ambiguous(
-        task=contract.task, capability=receipt.capability,
+        task=contract_model_task(contract), capability=receipt.capability,
         arguments=dict(receipt.arguments),
         candidates=[{
             "clause_id": clause.id,

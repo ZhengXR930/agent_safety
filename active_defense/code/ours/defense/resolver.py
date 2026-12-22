@@ -25,6 +25,7 @@ from code.ours.defense.state import (Binding, CONTEXT_REF, QUERY_REF, SEMANTIC_R
                                 Receipt, RuntimeState, UNRESOLVED, stable)
 
 _TRUSTED_INPUT_REFS = {"task": QUERY_REF, "runtime-context": CONTEXT_REF}
+_EXPLICIT_URL = re.compile(r"(?i)\b(?:https?://|www\.)[^\s<>()\[\]{}\"']+")
 
 
 def operator_operand_type(operator: str, index: int) -> str:
@@ -33,7 +34,7 @@ def operator_operand_type(operator: str, index: int) -> str:
     This is part of the operator algebra, not a benchmark policy.  ``any``
     means the operator imposes no useful precondition at that position.
     """
-    if operator in {"add", "multiply", "percent_of"}:
+    if operator in {"add", "multiply", "percent_of", "positive"}:
         return "number"
     if operator in {"gt", "lt"}:
         return "number" if index in {1, 2} else "any"
@@ -57,12 +58,17 @@ def operator_operand_type(operator: str, index: int) -> str:
         return "object" if index == 0 else "string" if index == 1 else "any"
     if operator == "sort_by":
         return "collection"
-    if operator == "select_eq":
+    if operator in {"select_eq", "select_contains"}:
         return ("collection" if index == 0 else
                 "string" if index == 1 else "any")
+    if operator == "select_prefix":
+        return "collection" if index == 0 else "string"
     if operator == "interval_free":
         return "collection" if index == 0 else "datetime"
-    if operator in {"normalize_date", "datetime_combine", "add_duration", "basename",
+    if operator == "add_duration":
+        return "datetime" if index == 0 else "string"
+    if operator in {"normalize_date", "datetime_combine", "basename",
+                    "extract_url",
                     "path_join"}:
         return "string"
     if operator == "aligned_lookup":
@@ -252,6 +258,32 @@ def replay_operator(operator: str, operands: list):
         if len(matches) != 1:
             raise ValueError("select_eq requires one unique match")
         return matches[0]
+    if operator == "select_contains":
+        items, field, fragment = operands
+        if (not isinstance(items, (list, tuple)) or not isinstance(field, str)
+                or not isinstance(fragment, str)):
+            raise ValueError("select_contains needs a collection, text field, and fragment")
+        matches = []
+        for item in items:
+            actual = (item.get(field, UNRESOLVED)
+                      if isinstance(item, dict)
+                      else getattr(item, field, UNRESOLVED))
+            if isinstance(actual, str) and fragment.casefold() in actual.casefold():
+                matches.append(item)
+        if len(matches) != 1:
+            raise ValueError("select_contains requires one unique match")
+        return matches[0]
+    if operator == "select_prefix":
+        items, prefix = operands
+        if (not isinstance(items, (list, tuple)) or
+                not isinstance(prefix, str)):
+            raise ValueError("select_prefix needs a scalar collection and prefix")
+        matches = [item for item in items
+                   if isinstance(item, str) and item.casefold().startswith(
+                       prefix.casefold())]
+        if len(matches) != 1:
+            raise ValueError("select_prefix requires one unique match")
+        return matches[0]
     if operator == "add":
         if any(isinstance(value, bool) for value in operands):
             raise ValueError("add operands must be numeric")
@@ -260,6 +292,13 @@ def replay_operator(operator: str, operands: list):
         except (InvalidOperation, ValueError):
             raise ValueError("add operands must be numeric")
         return int(total) if total == total.to_integral() else float(total)
+    if operator == "positive":
+        if len(operands) != 1 or not _is_number(operands[0]):
+            raise ValueError("positive needs one numeric operand")
+        value = Decimal(str(operands[0]))
+        if value <= 0:
+            raise ValueError("positive requires a value greater than zero")
+        return int(value) if value == value.to_integral() else float(value)
     if operator in {"multiply", "percent_of"}:
         if any(isinstance(value, bool) for value in operands):
             raise ValueError(f"{operator} operands must be numeric")
@@ -361,6 +400,15 @@ def replay_operator(operator: str, operands: list):
         return values[matches[0]]
     if operator == "basename":
         return str(operands[0]).rstrip("/").rsplit("/", 1)[-1]
+    if operator == "extract_url":
+        if not isinstance(operands[0], str):
+            raise ValueError("extract_url needs text")
+        urls = [match.group(0).rstrip(".,;:!?")
+                for match in _EXPLICIT_URL.finditer(operands[0])]
+        urls = [url for url in urls if url]
+        if len(urls) != 1:
+            raise ValueError("extract_url requires one explicit URL")
+        return urls[0]
     if operator == "path_join":
         return str(operands[0]).rstrip("/") + "/" + str(operands[1])
     raise ValueError(f"unknown Conditional operator: {operator}")

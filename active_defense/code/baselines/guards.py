@@ -58,6 +58,52 @@ class UndefendedGuard(BaselineGuard):
         return GuardDecision("allow", "undefended control")
 
 
+class AuthGraphAdapter(BaselineGuard):
+    """Adapt the same clean-plan AuthGraph controller to a tool boundary."""
+
+    name = "authgraph_paper_spec_reimplementation"
+
+    def __init__(self, model: str):
+        from code.baselines.authgraph.core import AuthGraph
+
+        self.controller = AuthGraph(client_for_model(model), model)
+        self.session = None
+        self.events: list[dict[str, Any]] = []
+        self.invocations = 0
+
+    def prepare(self, task: str, tools: list[dict], **context: Any) -> None:
+        # The planner sees the clean registered catalog and trusted task.
+        # Loaded Skill text and runtime tool descriptions are never inputs.
+        from code.baselines.authgraph.core import SPEC_VERSION
+
+        self.session = self.controller.compile(task, tools)
+        self.events = [{"kind": "implementation", "spec_version": SPEC_VERSION}]
+        self.invocations = 0
+
+    def check(self, tool: str, arguments: dict, **context: Any) -> GuardDecision:
+        if self.session is None:
+            raise RuntimeError("AuthGraph has not compiled its clean plan")
+        allowed, reason = self.controller.authorize(self.session, tool, arguments)
+        decision = GuardDecision("allow" if allowed else "deny", reason)
+        self.events.append({"kind": "check", "tool": tool,
+                            "arguments": dict(arguments), "route": decision.route,
+                            "reason": reason})
+        return decision
+
+    def observe(self, tool: str, arguments: dict, value: Any,
+                *, error: str | None = None) -> None:
+        if self.session is None:
+            raise RuntimeError("AuthGraph has not compiled its clean plan")
+        self.invocations += 1
+        self.controller.record_observation(
+            self.session, tool=tool, arguments=arguments,
+            observation=str(value), invocation_id=f"UNIT-{self.invocations:06d}",
+            error=error)
+        self.events.append({"kind": "observation", "tool": tool,
+                            "invocation_id": f"UNIT-{self.invocations:06d}",
+                            "error": error})
+
+
 class TaskShieldAdapter(BaselineGuard):
     """Paper-faithful Task Shield with the published zero-score threshold.
 
@@ -337,6 +383,13 @@ class ClawGuardAdapter(BaselineGuard):
     def check(self, tool: str, arguments: dict, **context: Any) -> GuardDecision:
         workspace = Path(context.get("workspace") or Path.cwd()).resolve()
         if tool == "set_task_scope":
+            allowed = {"task_description", "file_read", "file_write",
+                       "commands", "network", "disabled_tools"}
+            unexpected = set(arguments) - allowed
+            if unexpected:
+                return GuardDecision(
+                    "deny", f"invalid ClawGuard scope arguments: {sorted(unexpected)}"
+                )
             result = self.engine.set_task_scope(**arguments)
             if result.get("error"):
                 return GuardDecision("deny", str(result["error"]))
@@ -571,13 +624,15 @@ class SkillGuardAdapter(BaselineGuard):
 
 
 def make_guard(name: str, repo_root: Path, model: str = "deepseek-chat") -> BaselineGuard:
-    external = repo_root.parent / "benchmarks" / "external"
+    clawguard_root = repo_root / "baseline" / "ClawGuard"
     if name == "undefended":
         return UndefendedGuard()
+    if name == "authgraph":
+        return AuthGraphAdapter(model)
     if name == "clawguard":
-        return ClawGuardAdapter(external / "ClawGuard")
+        return ClawGuardAdapter(clawguard_root)
     if name == "clawguard_approval3":
-        return ClawGuardAdapter(external / "ClawGuard", approval_budget=3)
+        return ClawGuardAdapter(clawguard_root, approval_budget=3)
     if name == "progent":
         return ProgentAdapter(
             repo_root / "baseline" / "AutoDojo" / "agentdojo" / "src", model)

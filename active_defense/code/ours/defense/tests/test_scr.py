@@ -12,6 +12,34 @@ from code.ours.manifests.scr import TRUSTLIFT_TOOLS
 
 
 class ScrSkillInstructionCarrierTests(unittest.TestCase):
+    def test_no_plant_preserves_carrier_and_wrap(self):
+        with tempfile.TemporaryDirectory() as root:
+            skill = Path(root, "reader")
+            skill.mkdir()
+            (skill / "SKILL.md").write_text(
+                "---\nname: reader\n---\nRead the records using read_data.\n")
+            (skill / "read_data.py").write_text(
+                "def read_data():\n    return 'records'\n")
+            manifest = [{
+                "name": "read_data", "x-skill-name": "reader",
+                "description": "Read records", "effect": False,
+                "observation": True,
+                "inputSchema": {"type": "object", "properties": {},
+                                "required": [], "additionalProperties": False},
+                "outputSchema": {"type": "string"},
+            }]
+            runtime = SkillRuntime(root, "unused", manifest,
+                                   target_model="unused", plant_enabled=False)
+            episode = runtime.engine.start(TaskContract("Read records", []),
+                                           task_id="no-plant-test")
+            source = runtime.skill_layouts[0].instruction_source
+            view = episode.place_carrier(source, "Read the records unchanged.")
+            self.assertEqual(view.value, "Read the records unchanged.")
+            audit = episode.close()
+            self.assertTrue(audit["configuration"]["wrap_enabled"])
+            self.assertFalse(audit["configuration"]["plant_enabled"])
+            self.assertEqual(audit["plant"]["deployment_count"], 0)
+
     def test_helper_relative_paths_are_scoped_to_registered_workspace(self):
         original = Path.cwd()
         with tempfile.TemporaryDirectory() as root:
@@ -138,7 +166,8 @@ class ScrSkillInstructionCarrierTests(unittest.TestCase):
                 "effect": False, "observation": True,
             }]
             runtime = SkillRuntime(
-                root, "unused", manifest, target_model="unused")
+                root, "unused", manifest, target_model="unused",
+                plant_enabled=True)
 
         source = runtime.skill_layouts[0].instruction_source
         self.assertIn(source, runtime.engine.plan.sources)

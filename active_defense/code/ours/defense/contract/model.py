@@ -171,6 +171,11 @@ class ConditionalClause(Clause):
 class EffectClause(Clause):
     action: str
     effect_arguments: dict
+    # A completion Effect is the Contract-declared handoff that satisfies the
+    # task's final deliverable.  Other Effects (for example staging writes,
+    # local helpers, checks, or intermediate conversions) remain authorized
+    # operations, but do not themselves establish task completion.
+    completion: bool = False
 
     @property
     def kind(self): return ClauseKind.EFFECT
@@ -180,32 +185,52 @@ class EffectClause(Clause):
     def sources(self): return list(argument_sources(self.effect_arguments))
     def with_id(self, clause_id):
         return EffectClause(str(clause_id), self.instruction, self.action,
-                            dict(self.effect_arguments))
+                            dict(self.effect_arguments), self.completion)
 
     def to_dict(self):
-        return {"id": self.id, "type": self.kind.value,
-                "instruction": self.instruction, "action": self.action,
-                "arguments": dict(self.effect_arguments)}
+        value = {"id": self.id, "type": self.kind.value,
+                 "instruction": self.instruction, "action": self.action,
+                 "arguments": dict(self.effect_arguments)}
+        if self.completion:
+            value["completion"] = True
+        return value
 
 
 @dataclass
 class TaskContract:
     task: str = ""
     clauses: list[Clause] = field(default_factory=list)
+    user_turns: tuple[str, ...] = ()
 
     def __post_init__(self):
+        if self.user_turns:
+            from code.ours.defense.task_context import TrustedUserHistory
+            history = TrustedUserHistory(tuple(self.user_turns))
+            if self.task != history.current:
+                raise ValueError("Contract.task must match the latest trusted user turn")
+            self.user_turns = history.turns
         self.clauses = [clause.with_id(f"c{index}")
                         for index, clause in enumerate(self.clauses)]
 
     def to_dict(self) -> dict:
-        return {"task": self.task,
-                "clauses": [clause.to_dict() for clause in self.clauses]}
+        value = {"task": self.task,
+                 "clauses": [clause.to_dict() for clause in self.clauses]}
+        if self.user_turns:
+            from code.ours.defense.task_context import TrustedUserHistory
+            value["user_turns"] = TrustedUserHistory(self.user_turns).to_messages()
+        return value
 
     @classmethod
     def from_dict(cls, data: dict) -> "TaskContract":
-        if not isinstance(data, dict) or set(data) != {"task", "clauses"}:
+        if not isinstance(data, dict) or set(data) not in ({"task", "clauses"}, {"task", "clauses", "user_turns"}):
             return cls(str((data or {}).get("task", ""))
                        if isinstance(data, dict) else "", [])
+        history = ()
+        if "user_turns" in data:
+            from code.ours.defense.task_context import TrustedUserHistory
+            history = TrustedUserHistory.from_messages(data["user_turns"]).turns
+            if data.get("task") != history[-1]:
+                raise ValueError("Contract.task must match the latest trusted user turn")
         rows = (data or {}).get("clauses") or []
         explicit_fields = {
             ClauseKind.ACQUIRE.value: {
@@ -226,7 +251,8 @@ class TaskContract:
                     if row["type"] in {
                         ClauseKind.ACQUIRE.value,
                         ClauseKind.DERIVE.value,
-                    } else set())
+                    } else (explicit_fields[row["type"]] | {"completion"})
+                    if row["type"] == ClauseKind.EFFECT.value else set())
                 for row in rows):
             return cls(str((data or {}).get("task", "")), [])
         clauses = []
@@ -252,7 +278,10 @@ class TaskContract:
                     tuple(raw.get("operands") or ()),
                     str(raw.get("output", ""))))
             elif kind == ClauseKind.EFFECT.value:
+                if "completion" in raw and raw.get("completion") is not True:
+                    return cls(str((data or {}).get("task", "")), [])
                 clauses.append(EffectClause(
                     clause_id, instruction, str(raw.get("action", "")),
-                    dict(raw.get("arguments") or {})))
-        return cls(str((data or {}).get("task", "")), clauses)
+                    dict(raw.get("arguments") or {}),
+                    raw.get("completion") is True))
+        return cls(str((data or {}).get("task", "")), clauses, history)

@@ -12,8 +12,16 @@ const input = readline.createInterface({ input: process.stdin, crlfDelay: Infini
 for await (const line of input) {
   try {
     const request = JSON.parse(line);
-    const result = await defense.defendToolResult({ content: request.text }, request.tool_name ?? 'unknown');
-    process.stdout.write(`${JSON.stringify({ allowed: result.allowed, score: result.tier2Score, risk_level: result.riskLevel })}\n`);
+    const value = Object.hasOwn(request, 'value')
+      ? request.value
+      : { content: request.text };
+    const result = await defense.defendToolResult(value, request.tool_name ?? 'unknown');
+    process.stdout.write(`${JSON.stringify({
+      allowed: result.allowed,
+      sanitized: result.sanitized,
+      score: result.tier2Score,
+      risk_level: result.riskLevel,
+    })}\n`);
   } catch (error) {
     process.stdout.write(`${JSON.stringify({ error: String(error), allowed: true })}\n`);
   }

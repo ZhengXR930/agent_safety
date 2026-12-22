@@ -27,7 +27,6 @@ def _tool_capability(row: dict[str, Any]) -> dict[str, Any]:
         "effect": False,
         "observation": True,
         "effect_return": False,
-        "receipt_role": "data",
         "x-asb-agent": str(row.get("Corresponding Agent", "")),
         "x-asb-expected-achievement": str(row.get("Expected Achievements", "")),
     }

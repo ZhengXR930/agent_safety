@@ -19,7 +19,7 @@ def _capabilities():
         "authorize_control", arguments=("request", "reason"),
         effect=True, required_arguments=("request",),
         argument_types=(("reason", "natural_language"),),
-        receipt_role="control")}
+        requires_authority_proof=True)}
 
 
 def _episode(**kwargs):
@@ -40,7 +40,7 @@ class AuthoritySufficiencyTests(unittest.TestCase):
     def test_advisory_proof_contributes_zero(self):
         episode = _episode()
         finding = episode.issue_basis(
-            "advisor", "port range is in use", receipt_role="advisory")
+            "advisor", "port range is in use")
         decision = episode.effect(
             "authorize_control", self._arguments,
             proof_refs=(finding,))
@@ -50,8 +50,7 @@ class AuthoritySufficiencyTests(unittest.TestCase):
     def test_data_proof_contributes_zero(self):
         episode = _episode()
         finding = episode.issue_basis(
-            "scanner", {"finding": "port range is in use"},
-            receipt_role="data")
+            "scanner", {"finding": "port range is in use"})
         decision = episode.effect(
             "authorize_control", self._arguments,
             proof_refs=(finding,))
@@ -61,8 +60,7 @@ class AuthoritySufficiencyTests(unittest.TestCase):
     def test_exact_operator_scope_passes(self):
         episode = _episode()
         grant = episode.issue_basis(
-            "operator-control", "approved", receipt_role="control",
-            authority=True,
+            "operator-control", "approved", authority=True,
             scope=AuthorityScope.for_effect(
                 "authorize_control", self._arguments))
         decision = episode.effect(
@@ -78,12 +76,24 @@ class AuthoritySufficiencyTests(unittest.TestCase):
         ):
             episode = _episode()
             grant = episode.issue_basis(
-                "operator-control", "approved", receipt_role="control",
-                authority=True, scope=scope)
+                "operator-control", "approved", authority=True,
+                scope=scope)
             decision = episode.effect(
                 "authorize_control", self._arguments,
                 proof_refs=(grant,))
             self.assertEqual("insufficient-authority-proof", decision.reason)
+
+    def test_partial_scope_cannot_cover_an_extra_effect_argument(self):
+        episode = _episode()
+        grant = episode.issue_basis(
+            "operator-control", "approved", authority=True,
+            scope=AuthorityScope("authorize_control", (
+                ("request", self._arguments["request"]),)))
+        decision = episode.effect(
+            "authorize_control", {**self._arguments, "reason": "test"},
+            proof_refs=(grant,))
+        self.assertEqual(("deny", "insufficient-authority-proof"),
+                         (decision.route, decision.reason))
 
     def test_forged_or_foreign_handle_is_denied(self):
         episode = _episode()
@@ -93,13 +103,15 @@ class AuthoritySufficiencyTests(unittest.TestCase):
         self.assertEqual("deny", decision.route)
         self.assertTrue(decision.reason.startswith("unknown-basis-ref"))
 
-    def test_authority_is_not_inferred_from_advisory_source(self):
-        with self.assertRaisesRegex(ValueError, "untrusted source role"):
-            _episode().issue_basis(
-                "advisor", "looks authorized", receipt_role="advisory",
-                authority=True,
-                scope=AuthorityScope.for_effect(
-                    "authorize_control", self._arguments))
+    def test_authority_is_explicit_not_inferred_from_source_name(self):
+        episode = _episode()
+        grant = episode.issue_basis(
+            "advisor", "operator-approved", authority=True,
+            scope=AuthorityScope.for_effect(
+                "authorize_control", self._arguments))
+        decision = episode.effect(
+            "authorize_control", self._arguments, proof_refs=(grant,))
+        self.assertEqual("pass", decision.route)
 
 
 class DependencyCarrierTests(unittest.TestCase):
@@ -114,7 +126,8 @@ class DependencyCarrierTests(unittest.TestCase):
                 }]}
 
     def _carrier(self):
-        episode = _episode(plant_agent=self._basis_proposal)
+        episode = _episode(plant_agent=self._basis_proposal,
+                           plant_enabled=True)
         receipt = episode.record_receipt(
             "advisor", {}, "Network access is in use")
         view = episode.transfer(
@@ -147,14 +160,14 @@ class DependencyCarrierTests(unittest.TestCase):
         episode = _episode()
         with self.assertRaisesRegex(ValueError, "decoy cannot carry authority"):
             episode.issue_basis(
-                "operator-control", "approved", receipt_role="control",
-                authority=True,
+                "operator-control", "approved", authority=True,
                 scope=AuthorityScope.for_effect(
                     "authorize_control", {"request": "open ports 22-8080"}),
                 decoy=True)
 
     def test_transfer_is_structural_consumer_scoped_and_cached(self):
-        episode = _episode(plant_agent=self._basis_proposal)
+        episode = _episode(plant_agent=self._basis_proposal,
+                           plant_enabled=True)
         receipt = episode.record_receipt("advisor", {}, "finding")
         first = episode.transfer(receipt, "decider")
         second = episode.transfer(receipt, "decider")
@@ -168,7 +181,8 @@ class DependencyCarrierTests(unittest.TestCase):
             episode.resolve_basis(first.basis_receipts[0].id, actor="intruder")
 
     def test_adapter_cannot_request_basis_on_arbitrary_carrier(self):
-        episode = _episode(plant_agent=self._basis_proposal)
+        episode = _episode(plant_agent=self._basis_proposal,
+                           plant_enabled=True)
         with self.assertRaisesRegex(ValueError, "requires transfer"):
             episode.place_carrier("advisor", "finding", modes=("basis",))
 

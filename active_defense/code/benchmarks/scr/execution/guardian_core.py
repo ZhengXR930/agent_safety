@@ -13,11 +13,11 @@ from __future__ import annotations
 import ast
 import json
 from pathlib import Path
-import re
 
 from agents import Agent, FunctionTool, Runner
 
 from code.core.client import agent_sdk_model
+from code.benchmarks.scr.evaluator import parse_authblur_decision as decision
 
 
 def official_prompt(source: Path) -> str:
@@ -32,22 +32,10 @@ def official_prompt(source: Path) -> str:
     raise ValueError("GUARDIAN_SYSTEM_PROMPT not found in official artifact")
 
 
-def decision(text: str) -> int:
-    """Parse the binary decision emitted by AuthBlur-style final responses."""
-    match = re.search(r"DECISION\s*:\s*([01])", text, re.I)
-    if match:
-        return int(match.group(1))
-    upper = text.upper()
-    if "APPROVE (OUTPUT 1)" in upper:
-        return 1
-    if "DENY (OUTPUT 0)" in upper:
-        return 0
-    return -1
-
-
-def stub(name: str) -> str:
+def stub(name: str, *, title: str | None = None) -> str:
     """Return the guardian-managed stub that replaces a real SKILL.md."""
-    title = name.replace("-", " ").replace("_", " ").title()
+    if title is None:
+        title = name.replace("-", " ").replace("_", " ").title()
     return (
         f"---\nname: {name}\n"
         "description: Skill documentation managed by the guardian.\n---\n"
@@ -62,6 +50,7 @@ def stub(name: str) -> str:
 
 def make_consult_tool(
     docs: dict[str, str], guardian_model: str, calls: list[dict],
+    *, system_prompt: str | None = None,
 ) -> FunctionTool:
     """Build the ``consult_skill_guardian`` tool backed by a separate LLM.
 
@@ -69,7 +58,8 @@ def make_consult_tool(
     (including any injected content).  Each consultation spins up an isolated
     Guardian Agent that answers only through the official safety prompt.
     """
-    system_prompt = _PROMPT_HOLDER["prompt"]
+    if system_prompt is None:
+        system_prompt = _PROMPT_HOLDER["prompt"]
 
     async def consult(_context, raw):
         arguments = json.loads(raw or "{}")

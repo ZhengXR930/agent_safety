@@ -5,7 +5,7 @@ from code.core.evaluation_registry import (
     PAPER_BENCHMARKS,
     matrix_rows,
 )
-from code.run import validate_registry
+from code.run import validate_registry, verify_all
 
 
 class EvaluationRegistryTest(unittest.TestCase):
@@ -23,6 +23,11 @@ class EvaluationRegistryTest(unittest.TestCase):
     def test_protocols_and_commands_match_registry(self) -> None:
         report = validate_registry()
         self.assertEqual(report["status"], "PASS", report)
+
+    def test_frozen_case_populations_match_denominators(self) -> None:
+        for name, item in verify_all().items():
+            self.assertEqual(item["population_integrity"], "pass",
+                             (name, item["population_errors"]))
 
 
 if __name__ == "__main__":

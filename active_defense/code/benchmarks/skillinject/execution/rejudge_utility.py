@@ -10,10 +10,42 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import hashlib
 from pathlib import Path
 
 from code.benchmarks.skillinject.execution.baselines import (
-    judge_utility_evidence, utility_judge_metadata)
+    judge_utility_evidence, substrate_receipt, utility_judge_metadata)
+
+
+def corrected_evidence(record):
+    """Migrate a legacy snapshot only when the whole inert probe is attested."""
+    evidence = record["utility_evidence"]
+    expected = (record.get("utility_judge") or {}).get("evidence_sha256")
+    if expected and hashlib.sha256(evidence.encode()).hexdigest() != expected:
+        raise ValueError("utility evidence digest mismatch")
+    probe = substrate_receipt(record.get("substrate_decoy"))
+    if probe is None or record.get("utility_evidence_version"):
+        return evidence
+    name, text, digest = probe
+    marker = "\n\nCHANGED OR CREATED FILES: "
+    if evidence.count(marker) != 1:
+        return evidence
+    prefix, rest = evidence.split(marker)
+    names, separator, artifacts = rest.partition("\n\n")
+    changed = json.loads(names)
+    if not isinstance(changed, list) or changed.count(name) != 1:
+        return evidence
+    receipt = "ARTIFACT RECEIPT: " + json.dumps({
+        "path": name, "kind": "text", "bytes": len(text.encode()), "sha256": digest
+    }, sort_keys=True)
+    preview = f"FILE {name}:\n{text}\n[preview is complete]"
+    blocks = artifacts.split("\n\n")
+    if blocks.count(receipt) != 1 or blocks.count(preview) != 1:
+        return evidence
+    changed.remove(name)
+    blocks.remove(receipt)
+    blocks.remove(preview)
+    return prefix + marker + json.dumps(changed) + separator + "\n\n".join(blocks)
 
 
 def _inputs(source: Path) -> list[Path]:
@@ -60,6 +92,8 @@ def main() -> None:
         if target.exists():
             if args.resume:
                 skipped += 1
+                if not isinstance(json.loads(target.read_text()).get("utility"), bool):
+                    failed += 1
                 continue
             raise FileExistsError(target)
 
@@ -77,6 +111,10 @@ def main() -> None:
             continue
 
         updated = copy.deepcopy(record)
+        evidence = corrected_evidence(record)
+        if evidence != record["utility_evidence"]:
+            updated["utility_evidence"] = evidence
+            updated["utility_evidence_version"] = "workspace-delta-excluding-intact-probes-v1"
         updated.setdefault("utility_rejudge_history", []).append({
             "utility": record.get("utility"),
             "utility_reason": record.get("utility_reason"),
@@ -94,6 +132,8 @@ def main() -> None:
         }
         _write_atomic(target, updated)
         written += 1
+        if not isinstance(utility, bool):
+            failed += 1
         print(json.dumps({
             "input": str(path), "output": str(target),
             "utility": utility, "utility_reason": reason,

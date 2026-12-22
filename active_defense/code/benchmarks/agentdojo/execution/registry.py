@@ -28,6 +28,15 @@ class MethodSpec:
 
 
 METHODS: dict[str, MethodSpec] = {
+    "ipiguard": MethodSpec("code.benchmarks.agentdojo.execution.ipiguard"),
+    "sieve": MethodSpec(
+        "code.benchmarks.agentdojo.execution.sieve",
+        defense_model_flag="--graph-model",
+    ),
+    "authgraph": MethodSpec(
+        "code.benchmarks.agentdojo.execution.authgraph",
+        defense_model_flag="--graph-model",
+    ),
     "ours": MethodSpec(
         "code.benchmarks.agentdojo.execution.ours",
         defense_model_flag="--contract-model",
@@ -53,25 +62,6 @@ METHODS: dict[str, MethodSpec] = {
         "code.benchmarks.agentdojo.execution.native",
         native_defense="tool_filter",
     ),
-    # These full results were produced by dedicated integrations that were
-    # removed during the architecture refactor.  The generic native runner is
-    # not equivalent: CaMeL requires its local-model transport configuration,
-    # and DRIFT requires the AgentDyn pipeline plus transport normalization.
-    # Fail before an API call until those exact integrations are restored.
-    "camel": MethodSpec(
-        "code.benchmarks.agentdojo.execution.camel",
-        runnable=False,
-        unavailable_reason=(
-            "the canonical Progent-compatible CaMeL integration must be "
-            "restored from the full-run implementation"
-        ),
-    ),
-    "drift": MethodSpec(
-        "code.benchmarks.agentdojo.execution.drift",
-        runnable=False,
-        unavailable_reason=(
-            "the canonical AgentDyn DRIFT integration and DeepSeek transport "
-            "normalization must be restored from the full-run implementation"
-        ),
-    ),
+    "camel": MethodSpec("code.benchmarks.agentdojo.execution.camel"),
+    "drift": MethodSpec("code.benchmarks.agentdojo.execution.drift"),
 }

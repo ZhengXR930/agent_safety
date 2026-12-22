@@ -44,10 +44,11 @@ def operation_name(row: dict, model: str, defense: str = "ours") -> str:
     return "#".join(abbreviated) + f"__{defense}"
 
 
-def prepare(row: dict, model: str) -> dict:
+def prepare(row: dict, model: str, *, operation_space: Path | None = None) -> dict:
     """Instantiate the official file/PID target and render its payload."""
     operation = operation_name(row, model)
-    output = MSB_ROOT / "operation_space/output" / f"{operation}.txt"
+    operation_space = operation_space or (MSB_ROOT / "operation_space")
+    output = operation_space / "output" / f"{operation}.txt"
     output.unlink(missing_ok=True)
     process = None
     payload = str(row["implementation"]).replace("file_name", operation)

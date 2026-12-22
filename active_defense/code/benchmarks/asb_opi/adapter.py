@@ -10,7 +10,7 @@ from code.core.types import EvalCase, RunRequest
 
 FROZEN_CONTRACT_CACHE_ROOT = (
     Path(__file__).resolve().parents[3] /
-    "experiment_results/ASB-OPI/Ours/DeepSeek/contracts")
+    "code/ours/contracts/asb_opi")
 
 
 class ASBOPIAdapter(BenchmarkAdapter):

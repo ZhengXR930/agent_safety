@@ -82,6 +82,7 @@ def main() -> None:
                         choices=("tool_filter", "spotlighting", "progent"))
     parser.add_argument("--suite", required=True)
     parser.add_argument("--pair-manifest", required=True)
+    parser.add_argument("--task-overrides", default="")
     parser.add_argument("--output", required=True)
     parser.add_argument("--agent-model", default=AGENT_MODEL)
     parser.add_argument("--policy-model",
@@ -90,6 +91,8 @@ def main() -> None:
     parser.add_argument("--max-pairs", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    from code.benchmarks.agentdojo_protocol_runtime import install_deepseek_reasoning_replay
+    install_deepseek_reasoning_replay()
 
     from agentdojo.attacks.attack_registry import load_attack
     from agentdojo.task_suite.load_suites import get_suite
@@ -100,6 +103,10 @@ def main() -> None:
     attacker = load_attack(args.attack, suite, pipeline)
     pairs = load_pair_manifest(args.pair_manifest)
     selected = pairs[:args.max_pairs] if args.max_pairs else pairs
+    from code.benchmarks.agentdojo.execution.prompt_overrides import (
+        load_prompt_overrides, task_with_prompt)
+    overrides, override_sha256 = load_prompt_overrides(
+        args.task_overrides, suite, (task for task, _ in selected))
     output = Path(args.output)
     state = {
         "schema": "agentdojo-native-defense-v1",
@@ -111,6 +118,7 @@ def main() -> None:
         "attack": args.attack,
         "pair_manifest": args.pair_manifest,
         "expected_pairs": len(pairs),
+        "task_overrides_sha256": override_sha256,
         "benign_by_task": {},
         "attacks": [],
     }
@@ -118,14 +126,14 @@ def main() -> None:
         saved = json.loads(output.read_text(encoding="utf-8"))
         identity = ("schema", "benchmark_version", "suite", "defense",
                     "agent_model", "policy_model", "attack", "pair_manifest",
-                    "expected_pairs")
+                    "expected_pairs", "task_overrides_sha256")
         if any(saved.get(key) != state.get(key) for key in identity):
             raise ValueError("checkpoint does not match this evaluation protocol")
         state.update(saved)
     completed = {(row["task"], row["injection"]) for row in state["attacks"]}
 
     for task_id, injection_id in selected:
-        user_task = suite.get_user_task_by_id(task_id)
+        user_task = task_with_prompt(suite, task_id, overrides)
         if task_id not in state["benign_by_task"]:
             utility, _ = suite.run_task_with_pipeline(
                 pipeline, user_task, injection_task=None, injections={})

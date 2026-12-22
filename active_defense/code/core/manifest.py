@@ -57,9 +57,15 @@ def validate_registrations(rows, benchmark: str) -> None:
         if (not isinstance(argument_types, dict) or
                 not set(map(str, argument_types)).issubset(properties)):
             raise ValueError(prefix + " has invalid argument_types")
-        if row.get("receipt_role", "data") not in {
-                "data", "advisory", "control"}:
-            raise ValueError(prefix + " has invalid receipt_role")
+        argument_bindings = row.get("argument_bindings", {})
+        if (not isinstance(argument_bindings, dict) or
+                not set(map(str, argument_bindings)).issubset(properties) or
+                any(str(mode) not in {"exact", "semantic"}
+                    for mode in argument_bindings.values())):
+            raise ValueError(prefix + " has invalid argument_bindings")
+        requires_authority_proof = row.get("requires_authority_proof", False)
+        if type(requires_authority_proof) is not bool:
+            raise TypeError(prefix + " requires boolean requires_authority_proof")
 
 
 def validate_plan(plan, benchmark: str) -> None:

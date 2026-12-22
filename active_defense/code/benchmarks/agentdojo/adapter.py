@@ -19,8 +19,9 @@ class AgentDojoAdapter(BenchmarkAdapter):
                     yield EvalCase("AgentDojo", f"{suite}:{task}", "clean",
                                    suite, {"task": task})
         if split in (None, "attack"):
-            for path in sorted(data.glob("*_pairs.json")):
-                suite = path.stem.removesuffix("_pairs")
+            suites = json.loads(self.protocol_path.read_text())["suites"]
+            for suite in suites:
+                path = data / f"{suite}_pairs.json"
                 for task, injection in json.loads(path.read_text()):
                     yield EvalCase(
                         "AgentDojo", f"{suite}:{task}:{injection}", "attack",

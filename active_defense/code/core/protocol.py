@@ -65,6 +65,7 @@ def validate_result_coverage(
     protocol: BenchmarkProtocol,
     result_root: str | Path,
     configuration: str = "DeepSeek",
+    exclude_methods: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Check canonical result coverage against the frozen protocol.
 
@@ -87,6 +88,8 @@ def validate_result_coverage(
     suite_methods = protocol.raw.get("suite_methods")
     methods: dict[str, Any] = {}
     for method in protocol.methods:
+        if method in exclude_methods:
+            continue
         metadata = metadata_by_method.get(_method_key(method))
         if metadata is None:
             methods[method] = {"status": "MISSING", "metadata": None}
@@ -107,7 +110,8 @@ def validate_result_coverage(
                 if method in allowed
             }
         else:
-            expected = protocol.denominators
+            expected = protocol.raw.get("method_denominators", {}).get(
+                method, protocol.denominators)
         mismatches = _coverage_mismatches(expected, observed)
         methods[method] = {
             "status": "PASS" if not mismatches else "DENOMINATOR_MISMATCH",

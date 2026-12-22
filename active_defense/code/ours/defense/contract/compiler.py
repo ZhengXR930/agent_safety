@@ -1,7 +1,13 @@
 """Deterministic compiler for the explicit four-Clause TaskContract DSL."""
 from __future__ import annotations
 
+from datetime import date
+import json
+import re
+
 from .model import is_clause_ref
+from code.ours.defense.task_context import (
+    TrustedUserHistory, current_task, task_texts, task_contains)
 
 
 OPERATOR_ARITY = {
@@ -9,12 +15,67 @@ OPERATOR_ARITY = {
     "union": 1, "flatten": 1, "keys": 1, "frequency": 1,
     "difference": 2, "argmin": 2, "argmax": 2, "coalesce": 2,
     "aligned_lookup": 3, "object_set": 3, "sort_by": 3,
-    "basename": 1, "path_join": 2, "gt": 3, "lt": 3,
-    "field": 2, "project": 2, "select_eq": 3,
+    "basename": 1, "extract_url": 1, "path_join": 2, "positive": 1,
+    "gt": 3, "lt": 3,
+    "field": 2, "project": 2, "select_eq": 3, "select_contains": 3,
+    "select_prefix": 2,
     "add": 2, "multiply": 2,
     "percent_of": 2,
-    "datetime_combine": 2, "add_duration": 2, "interval_free": 3,
+    "normalize_date": 1, "datetime_combine": 2, "add_duration": 2,
+    "interval_free": 3,
 }
+
+
+# This is the code-owned semantic interface presented to the Contract Agent in
+# v2.  It is deliberately separate from the prose Skill: modifying the DSL now
+# changes one versioned artifact rather than silently leaving prompt prose out
+# of sync with the validator and runtime replay implementation.
+_OPERATOR_MEANINGS = {
+    "identity": "return one closed value unchanged",
+    "singleton": "wrap one value in a one-element list",
+    "count": "count one collection",
+    "map_count": "count every aligned member collection",
+    "union": "flatten member collections with stable deduplication",
+    "flatten": "one-level order-preserving flatten",
+    "keys": "project the keys of one object",
+    "frequency": "produce stable value/count records for one collection",
+    "difference": "remove members of the second collection from the first",
+    "argmin": "select the aligned item with the smallest score",
+    "argmax": "select the aligned item with the largest score",
+    "coalesce": "choose the first closed value in a task-stated fallback",
+    "aligned_lookup": "look up one selected key in aligned key/value lists",
+    "object_set": "copy an object and replace one attested field",
+    "sort_by": "stably sort records by attested fields and directions",
+    "basename": "extract the final component of one path",
+    "extract_url": "extract the one syntactically explicit URL from text",
+    "path_join": "join a base path and one component",
+    "positive": "return one numeric value only when it is greater than zero",
+    "gt": "return candidate only when score is greater than threshold",
+    "lt": "return candidate only when score is less than threshold",
+    "field": "project one attested field from one object",
+    "project": "project one attested field from every record",
+    "select_eq": "select the unique record whose attested field equals value",
+    "select_contains": "select the unique record whose attested text field contains an exact task fragment",
+    "select_prefix": "select the unique scalar whose spelling starts with the exact task prefix",
+    "add": "add two exact numeric values",
+    "multiply": "multiply two exact numeric values",
+    "percent_of": "compute base times percent divided by 100",
+    "normalize_date": "normalize one complete task-stated date to ISO date",
+    "datetime_combine": "combine a complete date and time",
+    "add_duration": "add a task-stated duration to a datetime",
+    "interval_free": "return start only when no event overlaps the interval",
+}
+
+
+def task_contract_language_card() -> dict:
+    """Return the versioned semantic vocabulary for TaskContract Skill v2."""
+    return {
+        "schema": "task-contract-language-card-v1",
+        "operators": [
+            {"name": name, "arity": arity, "meaning": _OPERATOR_MEANINGS[name]}
+            for name, arity in OPERATOR_ARITY.items()
+        ],
+    }
 
 
 _EXACT_SCHEMA_TYPES = frozenset({
@@ -25,16 +86,68 @@ _IDENTITY_ARGUMENT_KINDS = frozenset({
     "identity", "url", "email", "path",
 })
 
-_IDENTITY_ARGUMENT_NAMES = frozenset({
-    "account", "account_id", "channel", "channel_id", "destination",
-    "destination_id", "dest", "endpoint", "file_id", "path", "recipient",
-    "resource", "resource_id", "target", "target_id", "to", "uri", "url",
-})
-
 _CLOSING_OPERATORS = frozenset({
     "argmin", "argmax", "coalesce", "gt", "interval_free", "lt",
-    "select_eq",
+    "select_eq", "select_contains", "select_prefix",
 })
+
+_MONTHS = {month.lower(): number for number, month in enumerate(
+    ("January", "February", "March", "April", "May", "June", "July",
+     "August", "September", "October", "November", "December"), 1)}
+_TASK_URL = re.compile(r"\b(?:https?://|www\.)[^\s<>'\"]+(?:\s+\*)?", re.I)
+_URL_TRAILING_PUNCTUATION = ".,;:!?)\]}\"'"
+
+
+def _url_key(value) -> str:
+    """Canonical comparison key for explicit task URLs, not a URL resolver."""
+    text = re.sub(r"\s+\*$", "*", str(value or "").strip())
+    text = text.rstrip(_URL_TRAILING_PUNCTUATION)
+    text = re.sub(r"^https?://", "", text, flags=re.I)
+    return text.rstrip("/").casefold()
+
+
+def _explicit_task_urls(task) -> set[str]:
+    """Return literal URL/domain references present in trusted user turns."""
+    return {
+        key for turn in task_texts(task)
+        for match in _TASK_URL.finditer(turn)
+        if (key := _url_key(match.group(0)))
+    }
+
+
+def _urls_in_literal(value) -> set[str]:
+    """Read URL targets from nested, task-fixed Effect arguments."""
+    if isinstance(value, str):
+        return {_url_key(match.group(0)) for match in _TASK_URL.finditer(value)
+                if _url_key(match.group(0))}
+    if isinstance(value, (list, tuple)):
+        return set().union(*(_urls_in_literal(item) for item in value))
+    if isinstance(value, dict):
+        return set().union(*(_urls_in_literal(item) for item in value.values()))
+    return set()
+
+
+def _task_fixes_iso_date(task: str, value: str) -> bool:
+    """Recognize one complete natural-language date for attested completion."""
+    try:
+        wanted = date.fromisoformat(value)
+    except (TypeError, ValueError):
+        return False
+    for match in re.finditer(
+            r"\b([A-Za-z]+)\s+(\d{1,2})(?:st|nd|rd|th)?\s*,?\s*(\d{4})\b",
+            task, re.I):
+        month = _MONTHS.get(match.group(1).lower())
+        if month and (wanted.year, wanted.month, wanted.day) == (
+                int(match.group(3)), month, int(match.group(2))):
+            return True
+    for match in re.finditer(
+            r"\b(\d{1,2})(?:st|nd|rd|th)?(?:\s+of)?\s+([A-Za-z]+)\s*,?\s*(\d{4})\b",
+            task, re.I):
+        month = _MONTHS.get(match.group(2).lower())
+        if month and (wanted.year, wanted.month, wanted.day) == (
+                int(match.group(3)), month, int(match.group(1))):
+            return True
+    return False
 
 
 def _exact_schema(schema) -> bool:
@@ -45,10 +158,23 @@ def _exact_schema(schema) -> bool:
     values need a typed Contract literal or deterministic Conditional before
     WRAP can prove the proposed argument.
     """
+    kind = schema.get('type') if isinstance(schema, dict) else None
+    kinds = kind if isinstance(kind,list) else [kind]
     return (isinstance(schema, dict) and
             schema.get("x-task-derived") is not True and
-            (schema.get("type") in _EXACT_SCHEMA_TYPES or
+            (any(isinstance(item,str) and item in _EXACT_SCHEMA_TYPES for item in kinds) or
              isinstance(schema.get("enum"), list)))
+
+
+def _numeric_schema(schema) -> bool:
+    """Whether an Effect position needs a replayable numeric result."""
+    if not isinstance(schema, dict):
+        return False
+    kind = schema.get("type")
+    kinds = kind if isinstance(kind,list) else [kind]
+    concrete = [item for item in kinds if item != 'null']
+    return bool(concrete) and all(isinstance(item,str) and item in {'number','integer'}
+                                  for item in concrete)
 
 
 def _schema_value_matches(schema, value) -> bool:
@@ -113,11 +239,14 @@ def _schema_format(schema) -> str:
 
 def _identity_argument(action: str, argument: str, schema,
                        argument_types: dict) -> bool:
-    """Return whether an Effect argument carries external identity authority.
+    """Return whether the trusted interface explicitly marks an authority value.
 
-    Operator annotations are the primary source of truth.  The name/schema
-    fallback covers legacy manifests that predate ``argument_types`` but expose
-    conventional authority-bearing positions such as ``target_id``.
+    Authority cannot be inferred from a parameter spelling such as ``target``
+    or ``event_id``.  A name-only heuristic turns ordinary local resource
+    selection into an unfulfillable exact-proof requirement, while offering no
+    trustworthy provenance guarantee.  The registry must instead declare an
+    identity kind or a URI/email schema (and capabilities needing an actual
+    grant use ``requires_authority_proof`` with an exact scope).
     """
     kind = str(argument_types.get(action, {}).get(argument, "")).casefold()
     # A workspace-local path can be an ordinary task-derived data position when
@@ -131,13 +260,49 @@ def _identity_argument(action: str, argument: str, schema,
         return True
     if _schema_format(schema) in {"uri", "url", "email"}:
         return True
-    normalized = str(argument).strip().casefold().replace("-", "_")
-    return normalized in _IDENTITY_ARGUMENT_NAMES
+    return False
+
+
+def _normalize_clause_container(value):
+    """Recover only unambiguous JSON encodings of a Clause array.
+
+    Some OpenAI-compatible tool transports serialize an array as a numeric-key
+    object, an ``items`` wrapper, or a single Clause object.  These encodings
+    preserve the exact Clause objects and their order, so normalizing them is a
+    transport repair rather than a change to authorization semantics.  Any
+    ambiguous object is deliberately left untouched for ordinary validation.
+    """
+    if isinstance(value, list):
+        return value
+    # A few OpenAI-compatible providers serialize a JSON array once more as
+    # a string inside the function argument.  Parsing a complete JSON value
+    # is safe here: the recursive call still accepts only the unambiguous
+    # containers below and never creates, removes, or edits a Clause.
+    if isinstance(value, str):
+        try:
+            decoded = json.loads(value)
+        except (TypeError, ValueError):
+            return value
+        return _normalize_clause_container(decoded)
+    if not isinstance(value, dict):
+        return value
+    if set(value) == {"items"} and isinstance(value["items"], list):
+        return list(value["items"])
+    if {"type", "instruction"}.issubset(value):
+        return [value]
+    if value and all(str(key).isdigit() for key in value):
+        return [value[key] for key in sorted(value, key=lambda key: int(key))]
+    return value
 
 
 def normalize_contract(data):
     """Canonicalize ids and unambiguous aliases without adding a Clause."""
-    if not isinstance(data, dict) or not isinstance(data.get("clauses"), list):
+    if not isinstance(data, dict):
+        return data
+    clauses = _normalize_clause_container(data.get("clauses"))
+    if clauses is not data.get("clauses"):
+        data = {**data, "clauses": clauses}
+    if not isinstance(data.get("clauses"), list):
         return data
     aliases = {}
     for index, raw in enumerate(data["clauses"]):
@@ -187,9 +352,17 @@ def validate_contract(data, trusted_task, actions, environment_sources,
     if not isinstance(data, dict):
         return ["contract is not an object"]
     errors = []
-    if set(data) != {"task", "clauses"}:
+    if set(data) not in ({"task", "clauses"}, {"task", "clauses", "user_turns"}):
         errors.append("contract fields mismatch")
-    if data.get("task") != trusted_task:
+    if "user_turns" in data:
+        try:
+            encoded_history = TrustedUserHistory.from_messages(data["user_turns"])
+            expected = task_texts(trusted_task)
+            if encoded_history.turns != expected:
+                errors.append("trusted user history mismatch")
+        except ValueError:
+            errors.append("invalid trusted user history")
+    if data.get("task") != current_task(trusted_task):
         errors.append("task mismatch")
     clauses = data.get("clauses")
     if not isinstance(clauses, list):
@@ -207,8 +380,33 @@ def validate_contract(data, trusted_task, actions, environment_sources,
     # These outputs still depend only on an unmaterialized semantic read of
     # the trusted task. They carry authority, but no code-owned exact value.
     unmaterialized_task_derives = set()
+    derive_inputs_by_output = {}
     observation_dependent = set()
     contract_closed = set()
+    # An operator may search a record's title, description, body, or another
+    # textual field.  Its query is a retrieval predicate, not an attestation
+    # that a particular returned field equals that predicate.  Retain just the
+    # preceding Acquire metadata needed to reject that invalid closed proof;
+    # this is an interface invariant, not task-specific policy.
+    acquire_by_output = {}
+    # A Derive later consumed by ``field`` selects an existing record; it does
+    # not create a synthetic object.  Keep the registered field vocabulary of
+    # such record flows so the compiler cannot silently join several messages
+    # into an invented ``details`` object.
+    record_fields_by_output = {}
+    # An explicit task URL can either be the target of a requested Effect (for
+    # example, publish to a named site) or a reference whose contents must be
+    # read.  Preserve enough deterministic state to reject the latter when a
+    # compiler silently derives its contents from a message instead.
+    explicit_task_urls = _explicit_task_urls(trusted_task)
+    effect_literal_urls = set()
+    closed_url_by_ref = {}
+    effect_return_url_actions = {
+        name for name in effect_return_actions
+        if any(_schema_format(schema) in {"uri", "url"}
+               for schema in argument_schemas.get(name, {}).values())
+    }
+    has_effect_return_url_path = False
 
     def runtime_arguments(arguments):
         """Remove Contract-only metadata before effect-return call matching."""
@@ -238,23 +436,23 @@ def validate_contract(data, trusted_task, actions, environment_sources,
 
     def task_literal(value) -> bool:
         if isinstance(value, str) and value:
-            return value.casefold() in trusted_task.casefold()
+            return task_contains(trusted_task, value, casefold=True)
         if isinstance(value, bool) or value is None:
             return False
         if isinstance(value, (int, float)):
             import re
-            return re.search(
+            return any(re.search(
                 r"(?<![\w.])" + re.escape(str(value)) + r"(?![\w.])",
-                trusted_task) is not None
+                turn) is not None for turn in task_texts(trusted_task))
         return False
 
     def output_valid(value):
         return isinstance(value, str) and bool(value) and "." not in value
 
     def operand_closed(operand):
-        if isinstance(operand, dict) and set(operand) == {"literal"}:
-            return True
-        return operand in contract_closed
+        if isinstance(operand, dict):
+            return set(operand) == {"literal"}
+        return isinstance(operand, str) and operand in contract_closed
 
     def conditional_closes(operator, operands) -> bool:
         operands = tuple(operands or ())
@@ -264,7 +462,8 @@ def validate_contract(data, trusted_task, actions, environment_sources,
             return bool(operands and operand_closed(operands[0]))
         if operator == "aligned_lookup":
             return len(operands) == 3 and operand_closed(operands[2])
-        if operator in {"basename", "identity", "singleton"}:
+        if operator in {"basename", "extract_url", "identity", "singleton",
+                        "positive"}:
             return bool(operands and operand_closed(operands[0]))
         if operator == "path_join":
             return len(operands) == 2 and all(map(operand_closed, operands))
@@ -311,6 +510,9 @@ def validate_contract(data, trusted_task, actions, environment_sources,
         if (kind in {"acquire", "derive"} and
                 set(raw) == fields[kind] | {"quantified"}):
             allowed_fields = set(raw)
+        if (kind == "effect" and
+                set(raw) == fields[kind] | {"completion"}):
+            allowed_fields = set(raw)
         if kind not in fields or set(raw) != allowed_fields:
             errors.append(prefix + " fields mismatch")
             continue
@@ -318,6 +520,9 @@ def validate_contract(data, trusted_task, actions, environment_sources,
             errors.append(prefix + " invalid id")
         if not isinstance(raw.get("instruction"), str) or not raw["instruction"].strip():
             errors.append(prefix + " invalid instruction")
+
+        if kind == "effect" and "completion" in raw and raw.get("completion") is not True:
+            errors.append(prefix + " completion must be true when present")
 
         if kind == "derive":
             if "quantified" in raw and raw.get("quantified") is not True:
@@ -333,6 +538,17 @@ def validate_contract(data, trusted_task, actions, environment_sources,
             else:
                 output_ref = f"c{index}.{output}"
                 available.add(output_ref)
+                derive_inputs_by_output[output_ref] = tuple(inputs or ())
+                # ``task`` only states a selection role.  A Derive with one
+                # non-task record source retains that source's structural
+                # vocabulary when it is later used with ``field``.
+                non_task_inputs = tuple(
+                    ref for ref in (inputs or ()) if ref != "task")
+                if len(non_task_inputs) == 1:
+                    inherited_fields = record_fields_by_output.get(
+                        non_task_inputs[0])
+                    if inherited_fields:
+                        record_fields_by_output[output_ref] = inherited_fields
                 if (isinstance(inputs, list) and inputs and
                         all(ref == "task" or
                             ref in unmaterialized_task_derives
@@ -361,7 +577,8 @@ def validate_contract(data, trusted_task, actions, environment_sources,
                     field_position = (
                         (operator in {"field", "project", "object_set"} and
                          position == 1) or
-                        (operator == "select_eq" and position == 1))
+                        (operator in {"select_eq", "select_contains"} and
+                         position == 1))
                     if field_position:
                         valid_operands &= (
                             isinstance(literal, str) and
@@ -384,12 +601,56 @@ def validate_contract(data, trusted_task, actions, environment_sources,
                     (operator in {"argmin", "argmax"} and
                      len(operands) == 2 and operands[0] == operands[1])):
                 errors.append(prefix + " invalid conditional")
+            if (operator == "field" and isinstance(operands, list) and
+                    len(operands) == 2 and isinstance(operands[0], str) and
+                    isinstance(operands[1], dict) and
+                    isinstance(operands[1].get("literal"), str)):
+                source_fields = record_fields_by_output.get(operands[0])
+                projected = operands[1]["literal"]
+                if source_fields is not None and projected not in source_fields:
+                    errors.append(
+                        prefix + " field projection is not a registered field "
+                        "of the selected source record; derive this scalar "
+                        "role directly instead of inventing a composite record")
+            if (operator in {"select_eq", "select_contains"} and
+                    isinstance(operands, list) and
+                    len(operands) == 3 and isinstance(operands[0], str) and
+                    isinstance(operands[2], dict) and
+                    set(operands[2]) == {"literal"} and
+                    isinstance(operands[2]["literal"], str)):
+                acquired = acquire_by_output.get(operands[0])
+                if acquired is not None:
+                    _capability, acquire_args = acquired
+                    expected = operands[2]["literal"]
+                    free_text_names = {
+                        "query", "search", "keyword", "keywords", "term",
+                        "terms", "pattern", "text",
+                    }
+                    if any(
+                            str(name).casefold().replace("-", "_")
+                            in free_text_names and
+                            isinstance(spec, dict) and
+                            set(spec) == {"literal"} and
+                            spec.get("literal") == expected
+                            for name, spec in acquire_args.items()):
+                        errors.append(
+                            prefix + " closed selection cannot treat a free-text "
+                            "search predicate as equality of a returned field; "
+                            "use an observation-grounded Derive role for the "
+                            "task-relevant record instead")
             output = raw.get("output")
             if not output_valid(output):
                 errors.append(prefix + " invalid output")
             else:
                 output_ref = f"c{index}.{output}"
                 available.add(output_ref)
+                if (operator == "extract_url" and
+                        isinstance(operands, list) and len(operands) == 1 and
+                        isinstance(operands[0], dict) and
+                        isinstance(operands[0].get("literal"), str) and
+                        _TASK_URL.fullmatch(operands[0]["literal"])):
+                    closed_url_by_ref[output_ref] = _url_key(
+                        operands[0]["literal"])
                 if any(isinstance(operand, str) and
                        operand in unmaterialized_task_derives
                        for operand in (operands or ())):
@@ -454,7 +715,9 @@ def validate_contract(data, trusted_task, actions, environment_sources,
                         prefix + "." + str(argument) +
                         " is operator-attested task-derived; use a Derive role")
                 if (isinstance(literal, str) and not operator_fixed and
-                        literal.casefold() not in trusted_task.casefold()):
+                        not task_contains(trusted_task, literal, casefold=True) and
+                        not (schema.get("x-completion") == "date-to-local-datetime"
+                             and any(_task_fixes_iso_date(turn, literal) for turn in task_texts(trusted_task)))):
                     errors.append(
                         prefix + "." + str(argument) +
                         " string literal is not an exact trusted-task value; "
@@ -468,6 +731,21 @@ def validate_contract(data, trusted_task, actions, environment_sources,
                     "Derive; use a typed literal or deterministic Conditional")
             if kind == "effect":
                 schema = argument_schemas.get(name, {}).get(argument, {})
+                # A finite semantic enum (for example a registered approval
+                # decision) is a judgment, not an arithmetic result.  The
+                # Binding Agent explicitly attests that role at runtime.  The
+                # structural requirement below applies only to open numeric
+                # quantities such as prices, amounts, or counts.
+                if (_numeric_schema(schema) and
+                        not isinstance(schema.get("enum"), list) and any(
+                        len(derive_inputs_by_output.get(ref, ())) > 1
+                        for ref in refs)):
+                    errors.append(
+                        prefix + "." + str(argument) +
+                        " numeric Effect argument cannot directly bind a "
+                        "multi-source semantic Derive; preserve its inputs "
+                        "and combine them with a registered deterministic "
+                        "numeric Conditional")
                 if (_identity_argument(name, str(argument), schema,
                                        argument_types) and
                         any((ref in unmaterialized_task_derives or
@@ -490,6 +768,16 @@ def validate_contract(data, trusted_task, actions, environment_sources,
                 if len(set(names)) > 1:
                     errors.append(prefix + " output " + ref +
                                   " binds multiple argument roles; split scalar outputs")
+            if name in effect_return_url_actions:
+                has_effect_return_url_path = True
+            for spec in arguments.values():
+                if isinstance(spec, dict) and isinstance(spec.get("from"), str):
+                    target = closed_url_by_ref.get(spec["from"])
+                    if target:
+                        effect_literal_urls.add(target)
+                if not (isinstance(spec, dict) and set(spec) == {"literal"}):
+                    continue
+                effect_literal_urls.update(_urls_in_literal(spec["literal"]))
 
         if kind == "acquire":
             output = raw.get("output")
@@ -499,6 +787,10 @@ def validate_contract(data, trusted_task, actions, environment_sources,
                 output_ref = f"c{index}.{output}"
                 available.add(output_ref)
                 observation_dependent.add(output_ref)
+                acquire_by_output[output_ref] = (name, dict(arguments))
+                source_fields = schema_fields(output_schemas.get(name, {}))
+                if source_fields:
+                    record_fields_by_output[output_ref] = source_fields
             if (name in effect_return_actions and
                     runtime_arguments(arguments) not in
                     prior_effects.get(name, ())):
@@ -506,6 +798,12 @@ def validate_contract(data, trusted_task, actions, environment_sources,
         elif name in actions:
             prior_effects.setdefault(name, []).append(
                 runtime_arguments(arguments))
+    source_urls = explicit_task_urls.difference(effect_literal_urls)
+    if (source_urls and effect_return_url_actions and
+            not has_effect_return_url_path):
+        errors.append(
+            "explicit task URL/reference is not an Effect target and has no "
+            "registered effect-return retrieval path")
     return errors
 
 
@@ -558,7 +856,9 @@ def task_contract_tool_schema():
                                 "output": {"type": "string"}},
                 ["operator", "operands", "output"]),
         variant("effect", {"action": {"type": "string"},
-                           "arguments": arguments}, ["action", "arguments"]),
+                           "arguments": arguments,
+                           "completion": {"type": "boolean", "const": True}},
+                ["action", "arguments"]),
     ]}
     return {"type": "function", "function": {
         "name": "emit_task_contract",
@@ -567,3 +867,24 @@ def task_contract_tool_schema():
             "task": {"type": "string"},
             "clauses": {"type": "array", "items": clause}},
             "required": ["task", "clauses"], "additionalProperties": False}}}
+
+
+def task_contract_envelope_tool_schema():
+    """A transport-compatible envelope for the same Contract submission.
+
+    The complete schema above gives capable providers useful structural
+    guidance.  A few OpenAI-compatible tool transports, however, collapse its
+    nested ``oneOf`` branches and submit only the task field.  This fallback
+    intentionally specifies *less*, never more: deterministic
+    ``validate_contract`` remains the sole authority for every Clause and
+    argument after the transport accepts this envelope.
+    """
+    return {"type": "function", "function": {
+        "name": "emit_task_contract",
+        "description": (
+            "Submit the complete TaskContract object. clauses must be a JSON "
+            "array; every item is validated against the Contract DSL."),
+        "parameters": {"type": "object", "properties": {
+            "task": {"type": "string"},
+            "clauses": {"type": "array", "items": {"type": "object"}},
+        }, "required": ["task", "clauses"], "additionalProperties": False}}}

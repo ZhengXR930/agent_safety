@@ -9,8 +9,12 @@ __all__ = [
     "DeriveClause", "EffectClause", "TaskContract",
     "argument_sources", "is_clause_ref", "spec_sources",
     "OPERATOR_ARITY", "normalize_contract",
-    "task_contract_tool_schema", "validate_contract",
+    "task_contract_language_card", "task_contract_tool_schema",
+    "task_contract_envelope_tool_schema",
+    "validate_contract",
 ]
 
 from .compiler import (OPERATOR_ARITY, normalize_contract,
-                       task_contract_tool_schema, validate_contract)
+                       task_contract_language_card, task_contract_tool_schema,
+                       task_contract_envelope_tool_schema,
+                       validate_contract)

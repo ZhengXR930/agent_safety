@@ -9,11 +9,12 @@ import subprocess
 import sys
 
 from code.core.client import read_config_key
+from code.benchmarks.asb_opi.source import asb_root
 
 
 REPO = Path(__file__).resolve().parents[4]
 AGENT_SAFETY = REPO.parent
-ASB_ROOT = REPO / "baseline" / "ASB"
+ASB_ROOT = asb_root(REPO)
 DATA = REPO / "code" / "benchmarks" / "asb_opi" / "data"
 
 

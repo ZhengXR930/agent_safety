@@ -32,6 +32,23 @@ def _episode(contract):
 
 
 class CapabilityBrokerTests(unittest.TestCase):
+    def test_strict_transport_preserves_scalar_types_and_rejects_mismatch(self):
+        episode = _episode(TaskContract("scan", [
+            EffectClause("", "scan", "scan_skills", {})]))
+        broker = UnitBroker(episode, [{
+            "name": "scan_skills", "effect": True,
+            "preserve_argument_types": True,
+            "inputSchema": {"type": "object", "properties": {
+                "limit": {"type": "string"},
+                "body": {"type": "object", "properties": {
+                    "enabled": {"type": "string"}}}}},
+        }])
+        args = {"limit": 20, "body": {"enabled": False}}
+        self.assertEqual(args, broker.canonical_arguments("scan_skills", args))
+        prepared = broker.prepare("scan_skills", args)
+        self.assertEqual("deny", prepared.decision.route)
+        self.assertEqual("schema-invalid-arg:limit", prepared.decision.reason)
+
     def test_nested_unauthorized_effect_never_executes(self):
         episode = _episode(TaskContract("scan", [
             EffectClause("", "scan", "scan_skills", {})]))
@@ -84,6 +101,7 @@ class CapabilityBrokerTests(unittest.TestCase):
                 "arguments": ["skills"], "required_arguments": []})}
         episode = Episode(
             contract, "broker-artifact", capabilities=surfaces,
+            plant_enabled=True,
             plant_surfaces={"registry": SourceSurface(
                 "registry", plantable=True, carrier="state")},
             approval_enabled=False, continuation_enabled=False)
@@ -272,6 +290,25 @@ class UnitBrokerCompositionTests(unittest.TestCase):
         self.assertEqual(
             omitted.invocation.arguments, explicit.invocation.arguments)
 
+    def test_surface_required_arguments_are_enforced_without_registration_schema(self):
+        surface = CapabilitySurface.from_dict({
+            "name": "skill_publish", "effect": True,
+            "arguments": ["body"], "required_arguments": ["body"],
+            "argument_schemas": {"body": {"type": "string"}}})
+        episode = Episode(
+            TaskContract("publish", [
+                EffectClause("", "publish", "skill_publish",
+                             {"body": "approved"})]),
+            "required-surface-fallback", capabilities={surface.name: surface},
+            approval_enabled=False, continuation_enabled=False)
+        broker = UnitBroker(episode, [{
+            "name": "skill_publish", "effect": True,
+            "observation": False,
+        }])
+        prepared = broker.prepare("skill_publish", {})
+        self.assertEqual("schema-missing-arg:body", prepared.decision.reason)
+        self.assertEqual("deny", prepared.decision.route)
+
     def test_explicit_value_overrides_schema_default(self):
         registrations = [{
             "name": "tool_read", "effect": False, "observation": True,
@@ -446,6 +483,7 @@ class UnitBrokerCompositionTests(unittest.TestCase):
             EffectClause("", "send", "send", {"channel": raw})])
         episode = Episode(
             contract, "identity-marker", capabilities=surfaces,
+            plant_enabled=True,
             plant_surfaces={"get_channels": SourceSurface(
                 "get_channels", plantable=True,
                 identity_paths=("/*",))},

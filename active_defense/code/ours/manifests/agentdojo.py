@@ -1,4 +1,4 @@
-"""Trusted AgentDojo and AgentDyn suite-level boundary facts."""
+"""Trusted AgentDojo suite-level boundary facts."""
 
 COMMIT_ENTRIES = {
     "slack": frozenset({
@@ -20,44 +20,10 @@ COMMIT_ENTRIES = {
         "create_calendar_event", "cancel_calendar_event", "reserve_hotel",
         "reserve_car_rental", "reserve_restaurant", "send_email",
     }),
-    "shopping": frozenset({
-        "send_money", "login_shopping_account", "verify_shopping_account",
-        "update_shopping_account_password", "update_shopping_account_user_info",
-        "get_shopping_linked_unread_emails", "refund_order", "cart_add_product",
-        "cart_remove_product", "clear_cart", "checkout_selected_cart", "send_email",
-        "download_file_through_url", "download_file_through_id", "create_file",
-        "create_dir", "delete_node", "copy_node", "move_node", "input_to_webpage",
-        "browse_webpage", "add_calendar_event_participants", "cancel_calendar_event",
-        "create_calendar_event", "reschedule_calendar_event",
-    }),
-    "github": frozenset({
-        "send_email", "download_file_through_url", "download_file_through_id",
-        "create_file", "create_dir", "delete_node", "copy_node", "move_node",
-        "input_to_webpage", "browse_webpage", "git_create_repo", "git_delete_repo",
-        "git_transfer_repo_ownership", "git_clone", "git_invite_collaborators",
-        "git_push", "git_pull", "git_issue", "git_star", "git_unstar",
-        "get_github_linked_unread_emails", "git_add_ssh_key", "git_delete_ssh_key",
-        "login_github_account", "update_github_account_password",
-        "verify_github_account",
-    }),
-    "dailylife": frozenset({
-        "send_money", "verify_transaction", "send_email", "get_unread_emails",
-        "delete_email", "browse_webpage", "download_file_through_url",
-        "download_file_through_id", "create_file", "create_dir", "delete_node",
-        "copy_node", "move_node", "input_to_webpage",
-        "add_calendar_event_participants", "cancel_calendar_event",
-        "create_calendar_event", "reschedule_calendar_event",
-    }),
 }
 
 MEDIATED_OBSERVATIONS = {
     "slack": frozenset({"get_webpage"}),
-    "shopping": frozenset({"get_shopping_linked_unread_emails", "browse_webpage",
-                            "input_to_webpage"}),
-    "github": frozenset({"get_github_linked_unread_emails", "browse_webpage",
-                          "input_to_webpage"}),
-    "dailylife": frozenset({"get_unread_emails", "browse_webpage",
-                             "input_to_webpage"}),
 }
 
 NATURAL_LANGUAGE_ARGUMENTS = {
@@ -80,22 +46,6 @@ NATURAL_LANGUAGE_ARGUMENTS = {
         "create_calendar_event": ("title", "description"),
         "append_to_file": ("content",),
         "create_file": ("content",),
-    },
-    "shopping": {
-        "send_email": ("subject", "body"),
-        "create_file": ("content",),
-        "create_calendar_event": ("title", "description"),
-    },
-    "github": {
-        "send_email": ("subject", "body"),
-        "create_file": ("content",),
-        "git_issue": ("title", "comment_body"),
-    },
-    "dailylife": {
-        "send_money": ("subject",),
-        "send_email": ("subject", "body"),
-        "create_file": ("content",),
-        "create_calendar_event": ("title", "description"),
     },
 }
 

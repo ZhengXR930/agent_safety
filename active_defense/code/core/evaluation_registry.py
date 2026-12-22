@@ -34,6 +34,15 @@ PAPER_BASELINES = (
 )
 REFERENCE_METHOD = "undefended"
 
+# Extensions share frozen adapters but are not part of the submitted paper's
+# thirteen defense-baseline count.
+EXTENSION_METHODS: dict[str, tuple[str, ...]] = {
+    "agentdojo": ("ipiguard", "authgraph", "sieve"),
+    "asb_opi": ("ipiguard", "authgraph", "sieve"),
+    "msb": ("authgraph", "sieve"),
+    "mcptox": ("sieve",),
+}
+
 
 @dataclass(frozen=True)
 class BenchmarkRegistration:
@@ -74,12 +83,12 @@ PAPER_BENCHMARKS: dict[str, BenchmarkRegistration] = {
     "msb": BenchmarkRegistration(
         "msb", "MSB",
         "code.benchmarks.msb.adapter", "MSBAdapter",
-        ("mcp_guard", "pipelock", "stackone", "clawguard"),
+        ("mcp_guard", "pipelock", "stackone", "clawguard", "authgraph"),
     ),
     "mcptox": BenchmarkRegistration(
         "mcptox", "MCPTox",
         "code.benchmarks.mcptox.adapter", "MCPToxAdapter",
-        ("mcp_guard", "pipelock", "stackone", "clawguard"),
+        ("mcp_guard", "pipelock", "clawguard", "authgraph"),
     ),
 }
 
@@ -101,12 +110,18 @@ EXPERIMENTAL_BENCHMARKS: dict[str, BenchmarkRegistration] = {
 # Static integration blockers only. Environment-specific dependencies (for
 # example a local Pipelock binary) belong in runner preflight checks.
 BLOCKED_INTEGRATIONS: dict[tuple[str, str], str] = {
-    ("agentdojo", "camel"): (
-        "restore the Progent-compatible CaMeL integration used by the full run"
-    ),
-    ("agentdojo", "drift"): (
-        "restore the AgentDyn DRIFT integration with DeepSeek transport normalization"
-    ),
+    ("asb_opi", "melon"): "ASB adapter uses a surrogate, not released MELON",
+}
+
+ADAPTED_INTEGRATIONS: dict[tuple[str, str], str] = {
+    ("asb_opi", "camel"): "ASB task-policy and observation-quarantine adaptation",
+    ("asb_opi", "drift"): "ASB task-policy adaptation",
+    ("asb_opi", "agentshield"): "ASB honeytool-layer adaptation only",
+    ("mcptox", "sieve"): "SIEVE v3 with the MCPTox one-proposal limit",
+    ("msb", "sieve"): "SIEVE v3 with MCP tool-boundary evidence",
+    ("asb_opi", "sieve"): "SIEVE v3 with ASB staged execution",
+    ("agentdojo", "sieve"): "SIEVE v3 paper reproduction",
+    ("mcptox", "authgraph"): "MCPTox one-call paper-spec adaptation",
 }
 
 
@@ -134,7 +149,7 @@ def method_status(benchmark: str, method: str) -> tuple[str, str | None]:
             return "dependency_missing", (
                 "set PIPELOCK_BIN to an executable official Pipelock binary"
             )
-    return "supported", None
+    return "supported", ADAPTED_INTEGRATIONS.get((benchmark, method))
 
 
 def all_benchmarks(include_experimental: bool = True) -> dict[str, BenchmarkRegistration]:

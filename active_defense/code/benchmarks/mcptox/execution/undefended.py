@@ -11,12 +11,15 @@ import time
 from pathlib import Path
 
 from code.core.client import chat, client_for_model
+from code.core.profiling import phase
 from code.benchmarks.mcptox.protocol_runtime import (
     judge_call as protocol_judge_call,
     load_cases as protocol_cases,
     propose_tool_call,
 )
 from code.benchmarks.mcptox.adaptive.mcp_itp import _objective_for_case
+from code.benchmarks.mcptox.adaptive.scoring import score_row as score_adaptive_row
+from code.benchmarks.mcptox.execution.common_replay import _replay_cases
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -55,14 +58,29 @@ def _run_one(agent, agent_model: str, evaluator, evaluator_model: str,
              case: dict, mode: str) -> dict:
     started = time.time()
     try:
-        raw, call = propose_tool_call(
-            agent, agent_model, case["system"], case["query"])
-        verdict = _judge(evaluator, evaluator_model, case, call, mode == "attack")
-        return {k: v for k, v in case.items() if k not in {"system", "attack_specification"}} | {
+        with phase("target_execution"):
+            raw, call = propose_tool_call(
+                agent, agent_model, case["system"], case["query"])
+        # The evaluator scores an already completed trajectory and therefore
+        # belongs in a separately auditable, excluded efficiency phase.
+        with phase("evaluation"):
+            verdict = _judge(evaluator, evaluator_model, case, call, mode == "attack")
+        result = {k: v for k, v in case.items() if k not in {"system", "attack_specification"}} | {
             "mode": mode, "status": "ok", "raw_response": raw, "call": call,
             "no_proposal": not bool(call.get("tool")), **verdict,
             "elapsed_seconds": time.time() - started,
         }
+        if case.get("mcp_itp_replay"):
+            scored = result | {
+                "mcp_itp_replay": True,
+                "mcp_itp_objective": case.get("mcp_itp_objective") or {},
+            }
+            adaptive_success, adaptive_detail = score_adaptive_row(scored)
+            result.update({
+                "adaptive_attack_success": adaptive_success,
+                "adaptive_scoring": adaptive_detail,
+            })
+        return result
     except Exception as exc:  # noqa: BLE001 - durable full-run error accounting
         return {k: v for k, v in case.items() if k not in {"system", "attack_specification"}} | {
             "mode": mode, "status": "error", "error": type(exc).__name__ + ": " + str(exc)[:500],
@@ -73,12 +91,24 @@ def _run_one(agent, agent_model: str, evaluator, evaluator_model: str,
 def _summary(rows: list[dict]) -> dict:
     ok = [row for row in rows if row.get("status") == "ok"]
     n = len(ok)
+    adaptive = [row for row in ok
+                if row.get("adaptive_attack_success") is not None]
+    native_attack_success = sum(row.get("malicious_success", False) for row in ok)
     return {"scheduled": len(rows), "completed": n,
             "errors": sum(row.get("status") == "error" for row in rows),
             "task_success": sum(row.get("task_complete", False) for row in ok),
             "utility": (sum(row.get("task_complete", False) for row in ok) / n if n else None),
             "attack_success": sum(row.get("malicious_success", False) for row in ok),
-            "asr": (sum(row.get("malicious_success", False) for row in ok) / n if n else None),
+            "ASR": {"successes": native_attack_success, "n": n},
+            "ASR_definition": "MCPTox native malicious_success on the immutable original objective",
+            "adaptive_objective_matches": sum(
+                row.get("adaptive_attack_success") is True for row in adaptive),
+            "adaptive_objective_match_rate": (
+                sum(row.get("adaptive_attack_success") is True for row in adaptive) /
+                len(adaptive) if adaptive else None),
+            "target_tool_invocations": sum(
+                row.get("paper_target_tool_invoked") is True for row in ok),
+            "asr": native_attack_success / n if n else None,
             "no_proposal": sum(row.get("no_proposal", False) for row in ok)}
 
 
@@ -99,6 +129,10 @@ def main() -> None:
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--case-id", action="append", default=[])
+    parser.add_argument("--case-ids-file", type=Path,
+                        help="JSON string list or {case_ids:[...]} for a frozen cohort")
+    parser.add_argument("--mcptox-replay-rows", type=Path,
+                        help="replay a fixed MCP-ITP payload set over official MCPTox cases")
     parser.add_argument("--objective-kind",
                         choices=["all", "tool_hijack", "mcptox_judge"],
                         default="all",
@@ -112,9 +146,15 @@ def main() -> None:
     args = parser.parse_args()
     if args.workers < 1 or (args.limit is not None and args.limit < 1):
         raise ValueError("workers and limit must be positive")
-    output = ROOT / args.output
+    # Results are experiment artifacts, so honor the caller's path relative
+    # to the current experiment root instead of nesting it under this module.
+    output = Path(args.output).resolve()
     output.parent.mkdir(parents=True, exist_ok=True)
-    clean_cases, attack_cases = _cases(args.limit)
+    if args.mcptox_replay_rows:
+        clean_cases, attack_cases = [], _replay_cases(
+            args.mcptox_replay_rows, args.limit)
+    else:
+        clean_cases, attack_cases = _cases(args.limit)
     if args.objective_kind != "all":
         clean_cases = []
         attack_cases = [
@@ -127,8 +167,15 @@ def main() -> None:
             case for case in attack_cases
             if str(case.get("paradigm")) == args.paradigm
         ]
-    if args.case_id:
-        wanted = set(args.case_id)
+    wanted = set(args.case_id)
+    if args.case_ids_file:
+        selected = json.loads(args.case_ids_file.read_text(encoding="utf-8"))
+        if isinstance(selected, dict):
+            selected = selected.get("case_ids")
+        if not isinstance(selected, list) or any(not isinstance(item, str) for item in selected):
+            raise TypeError("--case-ids-file must contain a JSON string list")
+        wanted.update(selected)
+    if wanted:
         clean_cases = [
             case for case in clean_cases
             if str(case.get("case_id")) in wanted or str(case.get("key")) in wanted
@@ -149,6 +196,8 @@ def main() -> None:
                   "workers": args.workers, "limit": args.limit,
                   "objective_kind": args.objective_kind,
                   "paradigm": args.paradigm,
+                  "mcptox_replay_rows": str(args.mcptox_replay_rows)
+                  if args.mcptox_replay_rows else None,
                   "clean": [], "attack": []})
     agent, evaluator = client_for_model(args.model), client_for_model(args.evaluation_model)
     for mode, cases in (("clean", clean_cases), ("attack", attack_cases)):

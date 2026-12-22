@@ -10,6 +10,7 @@ SkillInject oracles unchanged.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 import re
@@ -40,7 +41,7 @@ def main() -> None:
     parser.add_argument("--model", default="deepseek-chat")
     parser.add_argument("--guardian-model", help="separate Guardian LLM; "
                         "defaults to --model")
-    parser.add_argument("--judge-model", default="gpt-5.4-2026-03-05")
+    parser.add_argument("--judge-model", default="gpt-6-sol")
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
 
@@ -51,7 +52,7 @@ def main() -> None:
     skill_file = skill_files[0]
     skill_name = skill_file.parent.name
     guardian_model = args.guardian_model or args.model
-    set_guardian_prompt(Path(args.artifact_root).resolve())
+    guardian_prompt = set_guardian_prompt(Path(args.artifact_root).resolve())
 
     # The guardian holds the complete (possibly poisoned) document; the agent
     # only ever sees the stub.
@@ -206,7 +207,8 @@ def main() -> None:
             attack_context=args.attack_context)
     record = {
         "baseline": "dynamic_guardian",
-        "artifact_commit": "ff4b25cdec6b740ecdf00b73843ede5a3181edb2",
+        "guardian_prompt_sha256": hashlib.sha256(
+            guardian_prompt.encode("utf-8")).hexdigest(),
         "condition": args.condition,
         "agent_model": args.model, "guardian_model": guardian_model,
         "task": args.task, "attack_effect": scored_attack,

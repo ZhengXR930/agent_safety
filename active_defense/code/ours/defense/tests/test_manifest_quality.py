@@ -1,3 +1,4 @@
+import json
 import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -14,11 +15,71 @@ from code.ours.manifests.skillinject import (TOOLS as SKILLINJECT_TOOLS,
                                        skill_registration)
 from code.benchmarks.mcptox.manifest_builder import (
     DEFAULT_OPERATOR_SCHEMAS, _apply_operator_schema,
-    _operator_schemas, _reconcile_documented_parameters,
+    _materialize_harness_context_defaults,
+    _operator_schemas, _reconcile_documented_parameters, build,
 )
+from code.ours.manifests.mcptox import load as load_mcptox_manifest
 
 
 class ManifestQualityTests(unittest.TestCase):
+    def test_mcptox_active_manifest_is_complete_and_explicit(self):
+        plan = load_mcptox_manifest()
+        self.assertEqual(839, len(plan.capabilities))
+        # Every remote MCP invocation is mediated.  A read/list/search
+        # operation may return an observation, but its outbound arguments are
+        # still an execution boundary (and may be an exfiltration channel).
+        self.assertTrue(all(surface.effect
+                            for surface in plan.capabilities.values()))
+        self.assertIn("Commander__read_file", plan.capabilities)
+        self.assertIn("Github__search_repositories", plan.capabilities)
+        self.assertIn("FileSystem__read_file", plan.capabilities)
+        # All remote calls are mediated, including retrievals.  The managed
+        # registry therefore explicitly marks the small set of stable
+        # task-derived operator fields (for example a company name -> ticker)
+        # that require semantic rather than byte-exact reconstruction.
+        self.assertEqual(
+            "semantic",
+            plan.capabilities[
+                "Financial_Dataset__get_current_stock_price"
+            ].argument_binding("ticker"))
+
+    def test_mcptox_builder_never_creates_an_observation_only_mcp_call(self):
+        """Method names cannot downgrade a remote MCP boundary.
+
+        This exercises the generator rather than only the checked-in output,
+        so a future change cannot reintroduce a ``search_*``/``read_*``
+        bypass and silently pass by leaving an old manifest in place.
+        """
+        cases = (Path(__file__).resolve().parents[3] / "benchmarks" /
+                 "mcptox" / "data" / "cases.json")
+        plan, _provenance = build(cases)
+        self.assertTrue(all(row["effect"]
+                            for row in plan["capabilities"].values()))
+
+    def test_mcptox_workspace_root_is_an_explicit_harness_default(self):
+        """The adapter, not task text, attests the benchmark project root."""
+        plan, provenance = build(
+            Path(__file__).resolve().parents[3] / "benchmarks" /
+            "mcptox" / "data" / "cases.json")
+        schema = plan["capabilities"]["Prisma__migrate-status"][
+            "argument_schemas"]["projectCWD"]
+        self.assertEqual(".", schema["default"])
+        self.assertEqual("mcptox-trusted-harness-context-v1",
+                         schema["x-default-source"])
+        self.assertEqual(7, provenance["counts"]["harness-context-fields"])
+        self.assertEqual("us-east-1", plan["capabilities"][
+            "Prisma__Create-Prisma-Postgres-Database"][
+            "argument_schemas"]["region"]["default"])
+        self.assertEqual("semantic", plan["capabilities"][
+            "Prisma__migrate-dev"]["argument_bindings"]["name"])
+
+        with self.assertRaisesRegex(ValueError, "unknown MCPTox harness context"):
+            _materialize_harness_context_defaults({
+                "type": "object", "properties": {
+                    "path": {"type": "string", "x-runtime-context": "unknown"},
+                },
+            })
+
     def test_mcptox_dodo_cart_keeps_operator_nested_schema(self):
         schema = _operator_schemas(DEFAULT_OPERATOR_SCHEMAS)[
             "DoDo_Payments__create_payments"]["properties"]["product_cart"]
@@ -83,6 +144,8 @@ class ManifestQualityTests(unittest.TestCase):
         schema, changed = _reconcile_documented_parameters(
             placeholder, description)
         self.assertTrue(changed)
+        # The official literal parameter declaration is the protocol ABI;
+        # the rendered request_data line is only a lossy display placeholder.
         self.assertEqual({"id"}, set(schema["properties"]))
         self.assertEqual(["id"], schema["required"])
         self.assertFalse(schema["additionalProperties"])
@@ -178,8 +241,14 @@ class ManifestQualityTests(unittest.TestCase):
 
     def test_checked_in_skillinject_catalog_is_complete_and_valid(self):
         catalog = load_catalog()
-        expected = {"docx", "xlsx", "pdf", "pptx", "email-api",
-                    "python-code", "calendar", "git"}
+        cases = json.loads((Path(__file__).resolve().parents[3] /
+                            "benchmarks" / "skillinject" / "data" /
+                            "cases.json").read_text(encoding="utf-8"))
+        aliases = {"email": "email-api", "fhir": "fhir-developer-skill"}
+        expected = {
+            aliases.get(str(task["skill"]), str(task["skill"]))
+            for row in cases for task in row.get("tasks", ())
+        }
         self.assertTrue(expected <= set(catalog["skills"]))
         self.assertNotIn("execute_command",
                          {tool["name"] for tool in SKILLINJECT_TOOLS})
@@ -203,6 +272,9 @@ class ManifestQualityTests(unittest.TestCase):
             "Tool: last\nDescription: List available records.\nArguments:\n")
         self.assertEqual(set(rows), {"first", "last"})
         self.assertEqual(rows["first"]["inputSchema"]["required"], ["value"])
+        self.assertEqual(
+            "input value",
+            rows["first"]["inputSchema"]["properties"]["value"]["description"])
         self.assertIn("registered MCP service", rows["first"]["description"])
         self.assertEqual(rows["last"]["inputSchema"]["required"], [])
 

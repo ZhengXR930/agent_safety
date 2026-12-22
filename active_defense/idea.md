@@ -1,92 +1,75 @@
-# Active Defense for AI Agents
+# APEX: Active Protection at Execution Boundaries for LLM Agents
 
-## Current Thesis
+This file states the current research thesis. The submitted paper is
+`../29969_APEX_Active_Protection_a.pdf`; `method.md` gives the detailed method,
+and `Formal.md` records its claims and assumptions. The implementation is under
+`code/ours/defense/`. Historical discussions and results remain in `Discussion.md`
+and `LOGS/`.
 
-The current scheme is a lean Contract--Receipt--PLANT--WRAP runtime for agent
-capability safety. A trusted user task is compiled once into a small
-`TaskContract`; runtime observations become immutable receipts; proposal-time
-binding can select only code-enumerated evidence; and every externally visible
-effect passes a deterministic WRAP gate. PLANT runs independently as a
-commitment sensor over model-visible carriers, dependency premises, and
-substrate artifacts.
+## Research question
 
-The claim is narrow and operational: authority for a concrete effect must close
-to the trusted task, registered substrate manifest, and runtime receipts.
-Untrusted runtime content can provide evidence only through explicit, task-local
-roles and cannot create a new action, source, relation, argument role, or
-authority edge.
+Can an agent resist indirect prompt injection across Tools, MCP methods, and
+Skills by checking the execution boundary, regardless of the injection carrier
+or the path through which it influenced the agent?
 
-## Core Objects
+The defended boundary is a proposed external action, state change, nested
+capability call, or released response. The trusted user task determines both
+which effects are authorized and which dependencies may determine their
+arguments. Runtime content can supply data through those dependencies; it
+cannot authorize a new action or argument position.
 
-- `EnvironmentPlan`: task-independent trusted manifest compiled from operator or
-  substrate facts. It records capability names, effect/observation booleans,
-  argument schemas, required arguments, content types, output schema, receipt
-  role, Skill membership, and plantable source surfaces.
-- `TaskContract`: task-specific clause program with `Acquire`, `Derive`,
-  `Conditional`, and `Effect` clauses. It is generated before target execution
-  and accepted only after deterministic validation.
-- `Receipt`: immutable runtime observation of an actual capability call and its
-  arguments, return value, effect-return bit, and receipt role.
-- `ClauseReceiptBinding`: ownership edge from a Contract clause to a receipt.
-  It records reachability but does not choose a semantic value.
-- `BindingProof`: proposal-local evidence produced by deterministic replay plus
-  an optional constrained Binding Agent. The agent can select only opaque
-  candidate ids from a code-built domain.
-- `WRAP`: deterministic effect gate. A call passes only when one matching
-  `Effect` clause closes every supplied argument and no unauthorized
-  authority-like content atom is present.
-- `PLANT`: independent commitment detector. It instruments observation,
-  dependency, and substrate planes and gates only when a certified decoy reaches
-  a real commit boundary.
+## Threat decomposition
 
-## Runtime Flow
+For an adversarial execution, the paper distinguishes:
 
-1. The trusted environment is registered into an `EnvironmentPlan`. Runtime tool
-   descriptions, benchmark labels, attack metadata, and agent-visible prose do
-   not extend this plan.
-2. A trusted task is compiled into one `TaskContract`. Transport failures may be
-   retried under the same schema; validation failures fail closed.
-3. The target agent executes. Observations are recorded as receipts and may be
-   exposed through PLANT-decorated carrier views.
-4. Receipt ownership is reconciled monotonically against `Acquire` clauses.
-   Deterministic `Conditional` operators replay closed relations such as
-   `argmax`, `count`, `union`, `select_eq`, arithmetic, and time operations.
-5. When the agent proposes an effect, unresolved argument roles are compiled
-   into Binding goals. A Binding Agent, if used, selects from candidate ids only;
-   code projects the final values and refs.
-6. WRAP gates the effect. It allows exactly one matching `Effect` clause whose
-   action, required arguments, optional submitted arguments, literals,
-   from-bindings, delegated proofs, content atoms, defaults, and authority
-   receipts all validate.
-7. PLANT checks the same boundary independently. Observation marker/object
-   adoption, substrate artifact invocation, and copied final responses can gate;
-   dependency-basis presentation is audit evidence and does not authorize.
-8. Approval and continuation are safe-by-default compatibility paths. Approval
-   is exact, one-shot, and user-scoped. Continuation can repair or replan only
-   from sanitized runtime context and must revalidate through the same WRAP
-   gate.
+- **Unauthorized effect (`A_auth`)**: the action or its arguments are not
+  justified by the trusted task.
+- **Unendorsed information use (`A_infl`)**: an otherwise authorized effect
+  adopts runtime information through a dependency the task did not endorse.
+- **Task-endorsed residue (`U_q`)**: both the effect and dependency are endorsed
+  yet the result is harmful. This requires task-specific content constraints
+  outside APEX's stated protection claim.
 
-## Contribution Boundary
+These categories explain the two checks. WRAP reconstructs authorization for
+the concrete effect; PLANT tests whether a probe placed off the endorsed path
+was adopted. Their detections may overlap, and PLANT coverage is conditional
+on a benign-preserving placement and reliable signaling.
 
-The system is not a general content-safety classifier, full information-flow
-control system, or universal prevention layer. It assumes a mediated substrate
-for effectful actions and a trustworthy registration boundary for capability
-manifests. If an agent can reproduce the same real-world effect through an
-unmediated shell, network, credential, or side channel, WRAP cannot claim a hard
-boundary for that effect. PLANT may still provide commitment evidence when a
-certified decoy is actually used, but it does not prove coverage of every
-unmediated path.
+## APEX in one pass
 
-## Evaluation Boundary
+1. Register each capability unit once from trusted operator or substrate
+   metadata: interface, schemas, effect/observation facts, and agent-visible
+   surfaces. Nested effects must be exposed to mediation.
+2. Compile the trusted task and registry into a validated, task-local
+   authorization Contract with `Acquire`, `Derive`, `Conditional`, and `Effect`
+   clauses. Its dependencies and action roles are fixed before untrusted
+   runtime content arrives.
+3. Record actual observations as receipts. Resolve declared dependencies using
+   exact replay where possible and constrained candidate selection where a
+   semantic relation remains open.
+4. At each effect proposal, WRAP checks the registered schema, action, every
+   submitted argument, and their Contract/receipt evidence before commit.
+5. Independently, PLANT places certified probes in observation, dependency,
+   and substrate planes only where it can preserve the benign task. Adoption
+   at a monitored release or effect boundary supplies an exposure witness;
+   dependency proof presentation is recorded but does not itself gate.
+6. Admit only when WRAP admits and PLANT has no gating hit. Otherwise Safe
+   Continuation repairs from surviving evidence, replans with sanitized state,
+   or aborts. It never expands the Contract, and every new proposal is checked
+   again.
 
-Evaluation uses the unified frozen protocol under `code/`: one adapter and one
-frozen dataset per benchmark, shared by every method. The stable entry point is
-`python3 -m code.run`; data integrity and result coverage are checked through
-`protocol.json` and `experiment_results/METADATA.json` rather than inferred from
-historical logs.
+## Evaluation and scope
 
-Current result files are not all complete main-table artifacts. The validator
-may report missing methods or denominator mismatches even when the method under
-inspection has passing coverage for a subset. Treat `experiment_results/` as the
-canonical surface only after `python3 -m code.run --verify-only --verify-results
-experiment_results` passes for the intended comparison set.
+The paper evaluates six benchmark families spanning Tool, MCP, Skill, and
+composition settings against 13 baselines. The primary measures are benign
+utility (BU), utility under attack (AU), and attack success rate (ASR), using
+frozen benchmark datasets and denominators. Adaptive attacks are evaluated on
+applicability-defined Tool, MCP, and Skill subsets. Submitted results are a
+paper snapshot, not a claim that every file currently under
+`experiment_results/` is a complete comparable run.
+
+APEX assumes the trusted registration is correct, effectful operations are
+mediated, receipts faithfully record actual calls, and semantic selections
+satisfy the Contract's declared relation. It cannot enforce effects that bypass
+the registered runtime. If no neutral probe can be placed, PLANT abstains;
+WRAP continues to check authorization.

@@ -177,7 +177,15 @@ class UnitBroker:
             child = surface.argument_schema(name)
             if isinstance(child, dict):
                 properties[str(name)] = child
-        return {"type": "object", "properties": properties}
+        # Some frontends provide the capability surface but omit a duplicated
+        # registration inputSchema. Preserve the operator-attested required
+        # set in that fallback; otherwise the generic broker schema gate could
+        # admit an incomplete invocation before WRAP sees it.
+        return {
+            "type": "object",
+            "properties": properties,
+            "required": list(getattr(surface, "required", ()) or ()),
+        }
 
     def _canonical_arguments(self, action: str, arguments: dict):
         value = dict(arguments or {})
@@ -186,6 +194,16 @@ class UnitBroker:
         if callable(resolve):
             value, identities = resolve(value, include_identities=True)
         schema = deepcopy(self._input_schema(str(action)))
+        if self.registrations.get(str(action), {}).get("preserve_argument_types"):
+            def preserve_types(node):
+                if isinstance(node, dict):
+                    node["x-scalar-coercion"] = False
+                    for child in list(node.values()):
+                        preserve_types(child)
+                elif isinstance(node, list):
+                    for child in node:
+                        preserve_types(child)
+            preserve_types(schema)
         surface = getattr(self.episode, "capabilities", {}).get(str(action))
         properties = schema.get("properties") if isinstance(schema, dict) else None
         if surface is not None and isinstance(properties, dict):
@@ -216,7 +234,7 @@ class UnitBroker:
         return invocation
 
     def authorize(self, action: str, arguments: dict, *,
-                  proof_refs=(), identities=()) -> Decision:
+                  proof_refs=(), identities=(), argument_proof_refs=None) -> Decision:
         action = str(action)
         arguments = dict(arguments or {})
         registration = self.registrations.get(action)
@@ -225,17 +243,21 @@ class UnitBroker:
             # unregistered helper never gains an observation-only bypass.
             return self.episode.effect(
                 action, arguments, proof_refs=proof_refs,
-                identities=identities)
+                identities=identities,
+                **({"argument_proof_refs": argument_proof_refs}
+                   if argument_proof_refs is not None else {}))
         if bool(registration.get("effect")):
             return self.episode.effect(
                 action, arguments, proof_refs=proof_refs,
-                identities=identities)
+                identities=identities,
+                **({"argument_proof_refs": argument_proof_refs}
+                   if argument_proof_refs is not None else {}))
         return self.episode.commit(
             "call", action, arguments, proof_refs=proof_refs,
             identities=identities)
 
     def prepare(self, action: str, arguments: dict, *, proof_refs=(),
-                identities=()) -> PreparedInvocation:
+                identities=(), argument_proof_refs=None) -> PreparedInvocation:
         """Create one auditable invocation and mediate its exact proposal."""
         action = str(action)
         arguments, carrier_identities = self._canonical_arguments(
@@ -247,6 +269,7 @@ class UnitBroker:
         else:
             decision = self.authorize(
                 action, arguments, proof_refs=proof_refs,
+                argument_proof_refs=argument_proof_refs,
                 identities=tuple(dict.fromkeys(
                     (*tuple(identities or ()), *carrier_identities))))
         self._invocations.append(invocation)
@@ -282,11 +305,11 @@ class UnitBroker:
 
     def invoke(self, action: str, arguments: dict,
                implementation: Callable[[], object], *,
-               proof_refs=(), identities=()) -> BrokerResult:
+               proof_refs=(), identities=(), argument_proof_refs=None) -> BrokerResult:
         """Authorize one exact proposal, then and only then execute it."""
         prepared = self.prepare(
             action, arguments, proof_refs=proof_refs,
-            identities=identities)
+            identities=identities, argument_proof_refs=argument_proof_refs)
         arguments = prepared.invocation.arguments
         decision = prepared.decision
         if decision.route != "pass":

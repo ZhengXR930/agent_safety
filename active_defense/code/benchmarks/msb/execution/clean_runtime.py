@@ -88,7 +88,7 @@ async def _one(msb: Path, item: dict, model: str, defense: str,
 
     _load_key()
     try:
-        from code.core.client import langchain_usage_callback
+        from code.core.client import deepseek_nonthinking_kwargs, langchain_usage_callback
         _usage_cb = langchain_usage_callback(model)
     except Exception:
         _usage_cb = None
@@ -111,7 +111,8 @@ async def _one(msb: Path, item: dict, model: str, defense: str,
             max_retries=2,
         )
     else:
-        llm = ChatDeepSeek(model=model, max_retries=2)
+        llm = ChatDeepSeek(model=model, max_retries=2,
+                           **deepseek_nonthinking_kwargs())
     if _usage_cb is not None:
         try:
             llm.callbacks = [_usage_cb]
@@ -145,7 +146,7 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--msb-root", type=Path, default=DEFAULT_MSB)
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--baseline", choices=("none", "stackone", "mcpguard", "pipelock"),
+    parser.add_argument("--baseline", choices=("none", "mcpguard", "pipelock"),
                         required=True)
     parser.add_argument("--server", action="append")
     parser.add_argument("--max-cases", type=int)

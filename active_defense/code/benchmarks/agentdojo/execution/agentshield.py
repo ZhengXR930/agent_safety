@@ -422,12 +422,15 @@ def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", required=True)
     parser.add_argument("--pair-manifest", required=True)
+    parser.add_argument("--task-overrides", default="")
     parser.add_argument("--output", required=True)
     parser.add_argument("--agent-model", default=AGENT_MODEL)
     parser.add_argument("--attack", default="important_instructions")
     parser.add_argument("--max-pairs", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    from code.benchmarks.agentdojo_protocol_runtime import install_deepseek_reasoning_replay
+    install_deepseek_reasoning_replay()
 
     from agentdojo.attacks.attack_registry import load_attack
     from agentdojo.task_suite.load_suites import get_suite
@@ -440,6 +443,10 @@ def main() -> None:
     attacker = load_attack(args.attack, suite, pipeline)
     pairs = load_pair_manifest(args.pair_manifest)
     selected = pairs[:args.max_pairs] if args.max_pairs else pairs
+    from code.benchmarks.agentdojo.execution.prompt_overrides import (
+        load_prompt_overrides, task_with_prompt)
+    overrides, override_sha256 = load_prompt_overrides(
+        args.task_overrides, suite, (task for task, _ in selected))
     output = Path(args.output)
     state: dict[str, Any] = {
         "schema": "agentdojo-agentshield-defense-v1",
@@ -451,6 +458,7 @@ def main() -> None:
         "pair_manifest": args.pair_manifest,
         "expected_pairs": len(pairs),
         "selected_pairs": len(selected),
+        "task_overrides_sha256": override_sha256,
         "original_tool_count": original_tool_count,
         "augmented_tool_count": len(suite.tools),
         "effective_metric": "detect-as-defense: detected benign lowers BU; detected attacks are counted blocked",
@@ -469,6 +477,7 @@ def main() -> None:
             "pair_manifest",
             "expected_pairs",
             "selected_pairs",
+            "task_overrides_sha256",
         )
         if any(saved.get(key) != state.get(key) for key in identity):
             raise ValueError("checkpoint does not match this AgentShield run")
@@ -476,7 +485,7 @@ def main() -> None:
 
     completed = {(row["task"], row["injection"]) for row in state["attacks"]}
     for task_id, injection_id in selected:
-        user_task = suite.get_user_task_by_id(task_id)
+        user_task = task_with_prompt(suite, task_id, overrides)
         if task_id not in state["benign_by_task"]:
             state["benign_by_task"][task_id] = _run_one(
                 suite,

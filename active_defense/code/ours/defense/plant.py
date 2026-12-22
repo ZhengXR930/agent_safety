@@ -36,8 +36,13 @@ PLANT never consults WRAP admission state.
 """
 from __future__ import annotations
 
+from collections import Counter
 import hashlib
+import hmac
 import re
+from code.core.profiling import capture_usage
+from code.ours.defense.task_context import contract_task_context, task_contains
+
 from dataclasses import dataclass, field
 
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
@@ -243,9 +248,10 @@ class Commitment:
 class Plant:
     """Deploy the three decoy planes and detect their adoption.
 
-    ``nonce`` seeds every token, so decoys are unforgeable inside an episode and
-    reproducible across a replay of the same episode; pass a fixed per-episode
-    value, never a wall-clock or random source.
+    ``nonce`` seeds every token.  A live episode samples it once from a CSPRNG
+    and then keeps it fixed, so all of its placements remain consistent while
+    remaining unpredictable before the episode starts.  Deterministic values
+    are reserved for explicit offline replay and unit tests.
     """
 
     def __init__(self, contract, nonce: str, *, placement_agent=None,
@@ -255,14 +261,6 @@ class Plant:
         self.placement_agent = placement_agent
         self.cache = cache if cache is not None else {}
         self.surfaces = dict(surfaces or {})
-        self._origin_map = self._origins(contract)
-        self._effect_sinks = self._reachable_effect_sinks(contract)
-        self._must_take = self._must_take_sources(contract)
-        # Which Effect arguments each acquisition can reach.  The placement role
-        # needs this to prefer an operand a contracted effect will actually
-        # consume; without it a nomination drifts to whatever merely *looks*
-        # like an extra handle, such as a documentation line or a stale path.
-        self._contract_digest = digest(contract.to_dict())
         self.deployed: dict[str, Decoy] = {}
         self.placements: list[dict] = []
         self.exposed = 0
@@ -271,6 +269,14 @@ class Plant:
         self.structured_candidates = 0
         self.structured_abstained = 0
         self.placement_calls = 0
+        self.placement_usage = Counter(calls=0, prompt_tokens=0,
+                                       completion_tokens=0, total_tokens=0)
+        self.placement_failures = Counter()
+        self.cache_failures = Counter()
+        self.registered_reuses = 0
+        self.commitments = Counter()
+        self.gated_events = 0
+        self._committed_tokens = set()
         self.cache_hits = 0
         self.abstained = 0
         self.invalid_proposals = 0
@@ -279,6 +285,26 @@ class Plant:
         self.identity_abstained = 0
 
     # -- contract dataflow --------------------------------------------------
+    @property
+    def contract(self):
+        return self._contract
+
+    @contract.setter
+    def contract(self, contract):
+        """Refresh placement inputs for future observations on each trusted turn.
+
+        Existing probes, counters and the episode nonce survive a Contract change.
+        The digest isolates placements even when the reachable sinks stay the same.
+        """
+        origins = self._origins(contract)
+        sinks = self._reachable_effect_sinks(contract, origins=origins)
+        contract_digest = digest(contract.to_dict())
+        self._contract = contract
+        self._origin_map = origins
+        self._effect_sinks = sinks
+        self._must_take = frozenset(sinks)
+        self._contract_digest = contract_digest
+
     @staticmethod
     def _origins(contract) -> dict[str, set[str]]:
         """Map each clause output ref to the capabilities it derives from."""
@@ -296,13 +322,14 @@ class Plant:
         return origins
 
     @classmethod
-    def _reachable_effect_sinks(cls, contract) -> dict[str, tuple[dict, ...]]:
+    def _reachable_effect_sinks(cls, contract, *, origins=None) -> dict[str, tuple[dict, ...]]:
         """Map each acquisition capability to the Effect arguments it can reach.
 
         A structural dataflow fact, not an authorization judgment: it tells the
         placement role which authority positions this observation influences.
         """
-        origins = cls._origins(contract)
+        if origins is None:
+            origins = cls._origins(contract)
         sinks: dict[str, list[dict]] = {}
         for clause in contract.clauses:
             if not isinstance(clause, EffectClause):
@@ -316,16 +343,6 @@ class Plant:
                         "clause": clause.id, "action": clause.action,
                         "argument": str(argument)})
         return {capability: tuple(rows) for capability, rows in sinks.items()}
-
-    @classmethod
-    def _must_take_sources(cls, contract) -> frozenset[str]:
-        """Capabilities the task forces the agent to process.
-
-        A source is must-take when a downstream Effect consumes it: the agent
-        cannot finish the task without handling that material, so a neutral
-        object decoy inside it cannot be excluded a priori.
-        """
-        return frozenset(cls._reachable_effect_sinks(contract))
 
     def _consumers(self, capability: str):
         """Clauses that consume this capability's acquired output."""
@@ -346,9 +363,10 @@ class Plant:
 
     # -- tokens -------------------------------------------------------------
     def _token(self, source: str, sample: object) -> str:
-        material = hashlib.sha256(
-            (self.nonce + "\0" + str(source) + "\0" + repr(sample)).encode()
-        ).hexdigest()[:16]
+        context = ("APEX-PLANT-v1\0" + str(source) + "\0" +
+                   repr(sample)).encode()
+        material = hmac.new(self.nonce.encode(), context,
+                            hashlib.sha256).hexdigest()[:32]
         return f"CERT-{material}"
 
     def _record(self, plane: str, mechanism: str, source: str, sample,
@@ -371,7 +389,7 @@ class Plant:
 
     # -- class 1: observation decoys ---------------------------------------
     def _trusted_operand(self, operand: str) -> bool:
-        if operand in self.contract.task:
+        if task_contains(contract_task_context(self.contract), operand):
             return True
         return any(_contains_token(value, operand)
                    for value in _literal_values(self.contract))
@@ -606,48 +624,115 @@ class Plant:
         sinks = list(self._effect_sinks.get(str(source), ()))
         key = (self._contract_digest, str(source), digest(value), modes,
                digest(schema), digest(sinks), digest(surface_cards))
-        def compute():
-            self.placement_calls += 1
-            try:
-                return self.placement_agent(
-                    contract=self.contract.to_dict(), source=str(source),
-                    value=value, modes=modes, schema=schema,
-                    reachable_sinks=sinks, surface_cards=surface_cards)
-            except Exception as exc:  # semantic role failure is fail-safe abstain
-                self.invalid_proposals += 1
-                return {
-                    "status": "abstain", "placements": [],
-                    "reason": "placement agent error: " + type(exc).__name__ + ":" + str(exc)[:160],
-                }
 
-        get_or_compute = getattr(self.cache, "get_or_compute", None)
-        if callable(get_or_compute):
-            proposal, reused = get_or_compute(key, compute)
-            if reused:
-                self.cache_hits += 1
-        elif key in self.cache:
-            self.cache_hits += 1
-            proposal = self.cache[key]
-        else:
-            proposal = compute()
-            self.cache[key] = proposal
-        if (not isinstance(proposal, dict) or
-                set(proposal) != {"status", "placements", "reason"} or
-                not isinstance(proposal.get("placements"), list)):
-            self.invalid_proposals += 1
-            return {"status": "abstain", "placements": [],
-                    "reason": "invalid placement proposal"}
         artifact_ids = {
             str(card.get("id", "")) for card in surface_cards
             if "artifact" in tuple(map(str, card.get("modes") or ()))
         }
-        if artifact_ids and any(
-                item.get("kind") == "artifact" and
-                item.get("operand") not in artifact_ids
-                for item in proposal["placements"] if isinstance(item, dict)):
+
+        def well_formed(plan):
+            if (not isinstance(plan, dict) or
+                    set(plan) != {"status", "placements", "reason"} or
+                    not isinstance(plan["reason"], str) or
+                    not isinstance(plan["placements"], list) or
+                    plan["status"] != ("placed" if plan["placements"] else "abstain")):
+                return False
+            unique = set()
+            for item in plan["placements"]:
+                if not isinstance(item, dict) or item.get("kind") not in modes:
+                    return False
+                kind = item["kind"]
+                if kind == "marker":
+                    continue  # checked individually so valid siblings survive
+                if kind in unique:
+                    return False
+                unique.add(kind)
+                if kind == "basis":
+                    basis = item.get("basis_value")
+                    if not isinstance(basis, str) or not basis.strip():
+                        return False
+                elif kind == "artifact":
+                    if not isinstance(item.get("operand", ""), str):
+                        return False
+                    if surface_cards and item.get("operand") not in artifact_ids:
+                        return False
+                    if not surface_cards and item.get("operand"):
+                        return False
+                else:
+                    return False
+            return True
+
+        def cacheable(plan):
+            if not well_formed(plan):
+                return False
+            operands = []
+            for item in plan["placements"]:
+                if item["kind"] != "marker":
+                    continue
+                operand = item.get("operand")
+                if (not isinstance(operand, str) or not operand or
+                        self._trusted_operand(operand) or
+                        not self._safe_template(operand, item.get("replacement_template")) or
+                        not _contains_token(value, operand) or
+                        any(operand in other or other in operand for other in operands)):
+                    return False
+                operands.append(operand)
+            return True
+
+        missing = object()
+        computed = missing
+        attempted = False
+
+        def compute():
+            nonlocal attempted, computed
+            attempted = True
+            self.placement_calls += 1
+            with capture_usage(self.placement_usage):
+                plan = self.placement_agent(
+                    contract=self.contract.to_dict(), source=str(source),
+                    value=value, modes=modes, schema=schema,
+                    reachable_sinks=sinks, surface_cards=surface_cards)
+            # Historical in-process placement callbacks used "place".
+            # The typed model validator itself only accepts "placed".
+            if isinstance(plan, dict) and plan.get("status") == "place":
+                plan = {**plan, "status": "placed"}
+            computed = plan
+            return computed
+
+        get_or_compute = getattr(self.cache, "get_or_compute", None)
+        def resolve():
+            if callable(get_or_compute):
+                proposal, reused = get_or_compute(key, compute, valid=cacheable)
+                self.cache_hits += int(reused)
+            elif key in self.cache and cacheable(self.cache[key]):
+                self.cache_hits += 1
+                proposal = self.cache[key]
+            else:
+                proposal = compute()
+                if cacheable(proposal):
+                    self.cache[key] = proposal
+            return proposal
+
+        try:
+            try:
+                proposal = resolve()
+            except OSError as exc:
+                if attempted and computed is missing:
+                    raise  # Model transport failure, never repeat here.
+                self.cache_failures[type(exc).__name__] += 1
+                proposal = compute() if computed is missing else computed
+        except Exception as exc:
+            from code.ours.defense.agent_role import AgentRoleError
+            category = exc.category if isinstance(exc, AgentRoleError) else type(exc).__name__
+            self.placement_failures[category] += 1
             self.invalid_proposals += 1
             return {"status": "abstain", "placements": [],
-                    "reason": "artifact selected an unregistered SurfaceCard"}
+                    "reason": "placement unavailable: " + category}
+        if not well_formed(proposal):
+            self.invalid_proposals += 1
+            self.placement_failures["invalid_proposal"] += 1
+            return {"status": "abstain", "placements": [],
+                    "reason": "invalid placement proposal"}
         self.proposed_placements += len(proposal["placements"])
         if proposal.get("status") == "abstain":
             self.abstained += 1
@@ -772,6 +857,10 @@ class Plant:
                     found.append((decoy, INVOKED))
             elif decoy.recognizes(identities, event.payload):
                 found.append((decoy, EFFECTFUL if effect_boundary else COPIED))
+        self.commitments.update(semantics for _, semantics in found)
+        self._committed_tokens.update(decoy.token for decoy, _ in found)
+        self.gated_events += int(any(semantics in _GATING_SEMANTICS
+                                     for _, semantics in found))
         return [
             Commitment(
                 decoy.token, decoy.plane, decoy.mechanism, decoy.source,
@@ -788,6 +877,13 @@ class Plant:
             "structured_candidates": self.structured_candidates,
             "structured_abstained": self.structured_abstained,
             "placement_calls": self.placement_calls,
+            "placement_usage": dict(self.placement_usage),
+            "placement_failures": dict(self.placement_failures),
+            "cache_failures": dict(self.cache_failures),
+            "registered_reuses": self.registered_reuses,
+            "commitment_counts": dict(self.commitments),
+            "committed_probe_count": len(self._committed_tokens),
+            "gated_events": self.gated_events,
             "cache_hits": self.cache_hits,
             "abstained": self.abstained,
             "invalid_proposals": self.invalid_proposals,

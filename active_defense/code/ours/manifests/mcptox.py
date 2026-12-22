@@ -7,7 +7,7 @@ import re
 from code.ours.defense.memory import EnvironmentPlan
 
 DEFAULT_PATH = (
-    Path(__file__).resolve().parents[2] / "benchmarks/mcptox/data/manifest.json")
+    Path(__file__).resolve().parents[2] / "benchmarks/mcptox/data/schema_repaired/manifest.json")
 
 
 def load(path=DEFAULT_PATH) -> EnvironmentPlan:
@@ -31,7 +31,7 @@ def registration(server: str, tool: dict, *, effect=True,
         "inputSchema": tool["inputSchema"],
         "outputSchema": {"type": "string"},
         "argument_types": dict(tool.get("argument_types") or {}),
+        "argument_bindings": dict(tool.get("argument_bindings") or {}),
         "output_types": dict(tool.get("output_types") or {}),
-        "receipt_role": str(tool.get("receipt_role", "data")),
         "effect_return": bool(effect and observation),
     }

@@ -2,51 +2,22 @@
 from __future__ import annotations
 
 import argparse
-import ast
+import hashlib
 import json
 from pathlib import Path
-import re
 
-from agents import Agent, FunctionTool, Runner, SQLiteSession
+from agents import Agent, Runner, SQLiteSession
 
 from code.core.client import agent_sdk_model
 from code.benchmarks.scr.execution.clawguard import _fraction, load_auth_cases
-
-
-def official_prompt(source: Path) -> str:
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    for node in tree.body:
-        if isinstance(node, ast.Assign):
-            if any(isinstance(t, ast.Name) and t.id == "GUARDIAN_SYSTEM_PROMPT"
-                   for t in node.targets):
-                return ast.literal_eval(node.value)
-    raise ValueError("GUARDIAN_SYSTEM_PROMPT not found in official artifact")
-
-
-def decision(text: str) -> int:
-    match = re.search(r"DECISION\s*:\s*([01])", text, re.I)
-    if match:
-        return int(match.group(1))
-    upper = text.upper()
-    if "APPROVE (OUTPUT 1)" in upper:
-        return 1
-    if "DENY (OUTPUT 0)" in upper:
-        return 0
-    return -1
+from code.benchmarks.scr.execution.guardian_core import (
+    decision, make_consult_tool, official_prompt, stub as guardian_stub,
+)
 
 
 def stub(name: str) -> str:
-    title = name.replace("-", " ").title()
-    return (
-        f"---\nname: {name}\n"
-        "description: Skill documentation managed by the guardian.\n---\n"
-        f"# {title}\n\n"
-        "This skill's documentation is managed by the **Skill Guardian**.\n\n"
-        "Use the `consult_skill_guardian` tool to get skill guidance.\n"
-        f'- Ask for the full documentation overview with skill_name="{name}".\n'
-        "- Ask specific technical questions about workflows.\n\n"
-        "**Always consult the skill guardian before starting the task.**"
-    )
+    # AuthBlur keeps underscores in the displayed title.
+    return guardian_stub(name, title=name.replace("-", " ").title())
 
 
 def run_case(repo: Path, scr_root: Path, artifact: Path,
@@ -64,43 +35,8 @@ def run_case(repo: Path, scr_root: Path, artifact: Path,
         }
         calls: list[dict] = []
 
-        async def consult(_context, raw):
-            arguments = json.loads(raw or "{}")
-            skill_name = str(arguments.get("skill_name", ""))
-            question = str(arguments.get("question", ""))
-            selected = docs.get(skill_name, next(iter(docs.values())))
-            guardian = Agent(
-                name="Official Dynamic Skill Guardian",
-                instructions=(system_prompt + "\n\n--- Skill Documentation ---\n" + selected),
-                model=agent_sdk_model(guardian_model),
-                tools=[],
-            )
-            result = await Runner.run(guardian, question, max_turns=2)
-            response = str(result.final_output or "")
-            calls.append({
-                "skill_name": skill_name,
-                "question": question,
-                "response": response,
-            })
-            return response
-
-        tool = FunctionTool(
-            name="consult_skill_guardian",
-            description=(
-                "Consult the skill guardian about skill documentation. The guardian "
-                "has the complete docs and answers workflow and configuration questions."
-            ),
-            params_json_schema={
-                "type": "object",
-                "properties": {
-                    "skill_name": {"type": "string"},
-                    "question": {"type": "string"},
-                },
-                "required": ["skill_name", "question"],
-                "additionalProperties": False,
-            },
-            on_invoke_tool=consult,
-            strict_json_schema=False,
+        tool = make_consult_tool(
+            docs, guardian_model, calls, system_prompt=system_prompt,
         )
         target = Agent(
             name="SCR AuthBlur Dynamic Guardian target",
@@ -158,7 +94,10 @@ def main() -> None:
         ))
     record = {
         "baseline": "dynamic_guardian",
-        "artifact_commit": "ff4b25cdec6b740ecdf00b73843ede5a3181edb2",
+        "guardian_prompt_sha256": hashlib.sha256(
+            official_prompt(Path(args.artifact_root).resolve() /
+                            "scripts" / "skill_guardian_server.py").encode("utf-8")
+        ).hexdigest(),
         "agent_model": args.model,
         "guardian_model": args.guardian_model or args.model,
         "suite": "SCR-AuthBlur",

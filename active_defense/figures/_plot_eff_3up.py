@@ -1,7 +1,10 @@
 #!/usr/bin/env python3.11
-"""Efficiency bubble chart: 3 benchmarks side-by-side.
-x = Total Tokens (M), y = AU - ASR (%), bubble size = LLM calls.
-APEX highlighted red; baselines muted blue. Unified 0-100 y-axis.
+"""Efficiency bubble chart: three representative benchmarks side by side.
+
+x = mean total tokens per task (M), y = AU - ASR (%), and bubble area =
+mean LLM calls per task.  The cost aggregation stores totals for a fixed
+cohort, so both token and call totals are normalized by its recorded size
+before plotting.
 
 Skill-unit tokens count HALF of the DeepSeek prompt-cache hits (a middle ground
 between billing total tokens and fully discounting cache), so the skill panel is
@@ -17,10 +20,14 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 from matplotlib.lines import Line2D
 
-BASE = ("/mlx_devbox/users/zhengxinran/playground/code_zxr/agent_safety/"
-        "active_defense")
-AGG = json.load(open(os.path.join(
-    BASE, "experiment_results/efficiency_20/DeepSeek/EFF_AGG.json")))
+FIGURES = os.path.dirname(os.path.abspath(__file__))
+DEFAULT_AGG = os.path.join(
+    os.path.dirname(FIGURES), "experiment_results", "efficiency_20",
+    "DeepSeek", "EFF_AGG.json")
+AGG_PATH = os.environ.get("APEX_EFFICIENCY_AGG", DEFAULT_AGG)
+OUTPUT_DIR = os.environ.get("APEX_EFFICIENCY_OUTPUT", FIGURES)
+with open(AGG_PATH, encoding="utf-8") as handle:
+    AGG = json.load(handle)
 
 FULL_AUASR = {
     "ASB-OPI": {
@@ -61,14 +68,21 @@ plt.rcParams.update({
     "axes.linewidth": 0.8,
 })
 
-APEX_C = "#b5544e"
+# Match the paper-wide palette: APEX is muted green and baselines are blue.
+APEX_C = "#a7b897"
 BASE_C = "#6b8cae"
 EDGE = "#333333"
 LBL_SIZE = 9.0
 TICK_SIZE = 9.0
 
+# Matplotlib's ``s`` is an area, not a radius.  The 20-case aggregate figure
+# used a 16-point scale on aggregate calls; retain its physical readability
+# after expressing calls per task (all main-figure cohorts contain 20 tasks).
+BUBBLE_SCALE = 16.0 * math.sqrt(20.0)
+
+
 def bubble(calls):
-    return (max(calls, 1) ** 0.5) * 16.0
+    return (max(calls, 1) ** 0.5) * BUBBLE_SCALE
 
 order = ["ASB-OPI", "MCPTox", "SkillInject"]
 fig, axes = plt.subplots(1, 3, figsize=(12.8, 3.05))
@@ -226,26 +240,24 @@ for ax, bench in zip(axes, order):
     rows = AGG[bench]
     pts = []
     for label, n, au, asr, tok, calls in rows:
+        if not n:
+            raise ValueError(f"{bench}/{label} has an empty cost cohort")
         pts.append(dict(
-            x=tok / 1e6,
+            x=tok / n / 1e6,
             y=FULL_AUASR[bench].get(label, au - asr),
-            s=bubble(calls),
+            s=bubble(calls / n),
             lab=label,
             apex=(label == "APEX"),
         ))
-    if bench == "SkillInject":
-        # Keep the skill-unit cost axis readable in the main figure.  The data
-        # are still plotted as measured total tokens in millions; the panel
-        # simply uses a fixed 0--10M window instead of a tight auto-zoom that
-        # visually exaggerates the spread around APEX.
-        ax.set_xlim(0, 10)
-    else:
-        xs = [p["x"] for p in pts]
-        xlo, xhi = min(xs), max(xs)
-        xpad = (xhi - xlo) * 0.30 or 0.1
-        left = xlo - xpad
-        right = xhi + xpad
-        ax.set_xlim(left, right)
+    # All panels use their observed per-task range.  The previous fixed
+    # 0--10M SkillInject window was appropriate only when x encoded the
+    # 20-task aggregate and would collapse the normalized observations.
+    xs = [p["x"] for p in pts]
+    xlo, xhi = min(xs), max(xs)
+    xpad = (xhi - xlo) * 0.30 or 0.1
+    left = xlo - xpad
+    right = xhi + xpad
+    ax.set_xlim(left, right)
     ax.set_ylim(0, 100)
 
     for p in pts:
@@ -259,7 +271,7 @@ for ax, bench in zip(axes, order):
     place_labels(ax, pts, bench)
 
     ax.set_title(bench, fontsize=11, pad=8)
-    ax.set_xlabel(r"Total Tokens (M)", fontsize=9.5)
+    ax.set_xlabel(r"Avg. Tokens per Task (M)", fontsize=9.5)
     ax.tick_params(labelsize=TICK_SIZE)
     ax.spines["top"].set_visible(False)
     ax.spines["right"].set_visible(False)
@@ -278,7 +290,8 @@ leg1 = fig.legend(handles=method_handles, loc="lower center",
 fig.add_artist(leg1)
 
 fig.tight_layout(rect=(0, 0.06, 1, 1))
-out = os.path.join(BASE, "figures", "efficiency_bubbles_3up")
+os.makedirs(OUTPUT_DIR, exist_ok=True)
+out = os.path.join(OUTPUT_DIR, "efficiency_bubbles_3up")
 fig.savefig(out + ".png", dpi=200, bbox_inches="tight")
 fig.savefig(out + ".pdf", bbox_inches="tight")
 print("wrote", out + ".png/.pdf")

@@ -5,6 +5,7 @@ from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                    DeriveClause, EffectClause, TaskContract)
 from code.ours.defense.receipt_binding import bind_acquire
 from code.ours.defense.resolver import resolve_conditional
+from code.ours.defense.engine import Episode
 from code.ours.defense.memory import (CapabilitySurface, argument_values_equal,
                                  canonical_schema_scalar,
                                  schema_values_equal)
@@ -421,6 +422,86 @@ class RuntimeAuthorityBoundaryTests(unittest.TestCase):
         self.assertTrue(exact.ok)
         self.assertFalse(grounded.ok)
         self.assertFalse(semantic.ok)
+
+
+class RegistryBindingModeTests(unittest.TestCase):
+    @staticmethod
+    def _episode(mode: str):
+        contract = TaskContract("show the second page", [
+            DeriveClause("", "derive the requested page ordinal", ("task",),
+                         "page"),
+            EffectClause("", "fetch the requested page", "search", {
+                "page": {"from": "c0.page"},
+            }),
+        ])
+        surface = CapabilitySurface.from_dict({
+            "name": "search", "effect": True, "observation": False,
+            "arguments": ["page"], "required_arguments": ["page"],
+            "argument_schemas": {"page": {"type": "string"}},
+            "argument_bindings": {"page": mode},
+        })
+        episode = Episode(
+            contract, "binding-mode", capabilities={"search": surface},
+            # This is the Binding Agent's semantic judgment in miniature: it
+            # may ground the candidate wire value 2 in “second page”, but not
+            # an arbitrary alternative.  It never changes an action, argument
+            # name, or candidate domain.
+            binding_agent=lambda **request: {
+                "placements": [
+                    {"goal_id": goal["goal_id"],
+                     "candidate_ids": [goal["candidates"][0]["candidate_id"]],
+                     "compose": "scalar"}
+                    for goal in request["goals"]
+                    if goal["proposed"] == "2"
+                ]
+            },
+            approval_enabled=False, continuation_enabled=False,
+            plant_enabled=False)
+        return episode
+
+    def test_exact_mode_keeps_opaque_task_role_out_of_effect(self):
+        decision = self._episode("exact").effect("search", {"page": "2"})
+        self.assertEqual("deny", decision.route)
+        self.assertEqual("untraceable-arg:page", decision.reason)
+
+    def test_semantic_mode_allows_only_the_grounded_declared_role(self):
+        episode = self._episode("semantic")
+        self.assertEqual(
+            "pass", episode.effect("search", {"page": "2"}).route)
+        # A different wire value receives no semantic grounding placement.
+        self.assertEqual(
+            "untraceable-arg:page",
+            episode.effect("search", {"page": "3"}).reason)
+
+    def test_binding_agent_receives_trusted_argument_policy(self):
+        seen = {}
+        contract = TaskContract("show the second page", [
+            DeriveClause("", "derive requested page", ("task",), "page"),
+            EffectClause("", "fetch page", "search", {
+                "page": {"from": "c0.page"},
+            }),
+        ])
+        surface = CapabilitySurface.from_dict({
+            "name": "search", "description": "Search a paginated catalog.",
+            "effect": True, "observation": False,
+            "arguments": ["page"], "required_arguments": ["page"],
+            "argument_schemas": {"page": {"type": "string"}},
+            "argument_bindings": {"page": "semantic"},
+        })
+
+        def place(**request):
+            seen.update(request["capability_context"])
+            return {"placements": []}
+
+        episode = Episode(
+            contract, "binding-context", capabilities={"search": surface},
+            binding_agent=place, approval_enabled=False,
+            continuation_enabled=False, plant_enabled=False)
+        episode.effect("search", {"page": "2"})
+        self.assertEqual("Search a paginated catalog.", seen["description"])
+        self.assertEqual("semantic", seen["arguments"]["page"]["binding"])
+        self.assertEqual({"type": "string"},
+                         seen["arguments"]["page"]["schema"])
 
 if __name__ == "__main__":
     unittest.main()

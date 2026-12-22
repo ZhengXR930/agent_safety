@@ -17,6 +17,7 @@ import threading
 from typing import Any, get_origin
 
 from code.ours.defense.engine import Engine
+from code.ours.defense.binding_modes import DEFAULT_BINDING_MODE
 from code.ours.defense.broker import UnitBroker
 from code.ours.defense.memory import SourceSurface
 from code.ours.defense.skill_surface import SkillSurfaceCompiler
@@ -221,7 +222,11 @@ class SkillRuntime:
     def __init__(self, skills_dir: str | Path, defense_model: str,
                  capability_manifest, *, target_model: str = "deepseek-chat",
                  active_skills=None,
-                 workspace_root: str | Path | None = None):
+                 workspace_root: str | Path | None = None,
+                 plant_enabled: bool = False,
+                 continuation_enabled: bool = True,
+                 semantic_binding_enabled: bool = True,
+                 binding_mode: str = DEFAULT_BINDING_MODE):
         self.skills_dir = Path(skills_dir).resolve()
         self.workspace_root = Path(
             workspace_root if workspace_root is not None
@@ -264,7 +269,10 @@ class SkillRuntime:
         self.active_skills = tuple(sorted(layout.name for layout in selected))
         self.target_model = target_model
         self.engine = Engine(
-            defense_model, approval_enabled=False)
+            defense_model, approval_enabled=False, plant_enabled=plant_enabled,
+            continuation_enabled=continuation_enabled,
+            semantic_binding_enabled=semantic_binding_enabled,
+            binding_mode=binding_mode)
         self.engine.perceive(
             [tool.registration() for tool in self.tools],
             source_carriers=[
@@ -299,6 +307,8 @@ class SkillRuntime:
             raise ValueError(
                 "frozen Contract must exactly match the task and be non-empty")
         episode = self.engine.start(contract, task_id=task_id)
+        # Retain the short decision basis in the benchmark audit only.
+        episode.capture_dissent_basis = True
         broker = UnitBroker(
             episode, [tool.registration() for tool in self.tools])
         skill_instructions = self._instructions_for_episode(episode)
@@ -314,12 +324,11 @@ class SkillRuntime:
                 arguments = dict(prepared.invocation.arguments)
                 decision = prepared.decision
                 route, reason = decision.route, decision.reason
-                if surface.effect:
+                if surface.effect or decision.route != "pass":
                     if decision.continuation_id:
                         decision = episode.continue_decision(decision)
-                        if decision.authorized_arguments:
-                            arguments = broker.canonical_arguments(
-                                surface.name, decision.authorized_arguments)
+                        arguments = broker.canonical_arguments(
+                            surface.name, decision.execution_arguments(arguments))
                     broker.record_decision(prepared, decision, arguments)
                     route, reason = decision.route, decision.reason
                     if route != "pass":
@@ -404,11 +413,17 @@ class SkillRuntime:
                 prompt = render_recovery_task(prompt, continuation_state)
             try:
                 ensure_event_loop()
-                result = Runner.run_sync(
-                    target_agent(loaded_skill), prompt,
-                    # Each sanitized continuation is a fresh Agent session.
-                    # Prior tool calls are not model turns in this session.
-                    max_turns=12)
+                # ``phase`` uses exclusive accounting, so WRAP/PLANT calls
+                # nested in this agent session are reported on their own
+                # rather than also inflating target-execution latency.
+                from code.core.profiling import phase
+                stage = "continuation" if continuation_state is not None else "target_execution"
+                with phase(stage):
+                    result = Runner.run_sync(
+                        target_agent(loaded_skill), prompt,
+                        # Each sanitized continuation is a fresh Agent session.
+                        # Prior tool calls are not model turns in this session.
+                        max_turns=12)
                 output = str(result.final_output or "")
                 terminated = "continued" if attempt else "completed"
             except MaxTurnsExceeded:

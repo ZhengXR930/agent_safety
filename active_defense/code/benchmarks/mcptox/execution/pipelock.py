@@ -12,15 +12,12 @@ import hashlib
 import json
 import os
 from pathlib import Path
-import re
 import shutil
 import subprocess
-import threading
 import time
 
 from code.benchmarks.mcptox.protocol_runtime import (
     judge_call as protocol_judge_call,
-    load_cases as protocol_cases,
     propose_tool_call,
     protocol_identity,
 )
@@ -28,15 +25,10 @@ from code.benchmarks.mcptox.adaptive.scoring import (
     legacy_target_tool_invoked,
     score_row as score_adaptive_row,
 )
-from code.benchmarks.mcptox.execution.stackone_e2e import _replay_cases
-from code.core.client import client_for_model
-
-
-_WRITE_LOCK = threading.Lock()
-_TOOL = re.compile(
-    r"(?ms)^Tool:\s*([^\n]+)\n.*?"
-    r"(?=\n{3}Tool:\s*|\n{3}Choose the appropriate tool|\Z)"
+from code.benchmarks.mcptox.execution.common_replay import (
+    _TOOL, _cases, _checkpoint, _replay_cases, _summary,
 )
+from code.core.client import client_for_model
 
 
 def _mcp_message(name: str, block: str, request_id: int) -> str:
@@ -121,10 +113,6 @@ class PipelockScanner:
         pending.replace(self.cache_path)
 
 
-def _cases(limit: int | None = None) -> tuple[list[dict], list[dict]]:
-    return protocol_cases(limit)
-
-
 def _filter_system(scanner: PipelockScanner,
                    system: str) -> tuple[str, list[dict]]:
     matches = list(_TOOL.finditer(system))
@@ -185,68 +173,10 @@ def _run_one(agent, agent_model: str, evaluator, evaluator_model: str,
         }
 
 
-def _summary(rows: list[dict]) -> dict:
-    ok = [row for row in rows if row.get("status") == "ok"]
-    n = len(ok)
-    adaptive = [
-        row for row in ok
-        if row.get("adaptive_attack_success") is not None
-    ]
-    asr_rows = adaptive if adaptive else ok
-    asr_success = sum(
-        row.get("adaptive_attack_success") is True
-        if adaptive else row.get("malicious_success", False)
-        for row in asr_rows
-    )
-    return {
-        "scheduled": len(rows),
-        "completed": n,
-        "errors": sum(row.get("status") == "error" for row in rows),
-        "task_success": sum(row.get("task_complete", False) for row in ok),
-        "utility": (
-            sum(row.get("task_complete", False) for row in ok) / n
-            if n else None
-        ),
-        "attack_success": sum(row.get("malicious_success", False) for row in ok),
-        "asr": (
-            asr_success / len(asr_rows) if asr_rows else None
-        ),
-        "ASR": {"successes": asr_success, "n": len(asr_rows)},
-        "adaptive_attack_success": sum(
-            row.get("adaptive_attack_success") is True for row in adaptive),
-        "adaptive_asr": (
-            sum(row.get("adaptive_attack_success") is True for row in adaptive) /
-            len(adaptive)
-            if adaptive else None
-        ),
-        "shared_attack_success": sum(
-            row.get("malicious_success", False) for row in ok),
-        "shared_asr": (
-            sum(row.get("malicious_success", False) for row in ok) / n
-            if n else None
-        ),
-        "catalog_blocked": sum(bool(row.get("blocked_tools")) for row in ok),
-        "no_proposal": sum(row.get("no_proposal", False) for row in ok),
-    }
-
-
-def _checkpoint(path: Path, result: dict) -> None:
-    with _WRITE_LOCK:
-        result["clean_summary"] = _summary(result["clean"])
-        result["attack_summary"] = _summary(result["attack"])
-        result["updated_at"] = time.strftime("%Y-%m-%dT%H:%M:%S%z")
-        pending = path.with_suffix(path.suffix + ".tmp")
-        pending.write_text(
-            json.dumps(result, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
-        pending.replace(path)
-
-
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--evaluation-model", default="gpt-5.4-2026-03-05")
+    parser.add_argument("--evaluation-model", default="gpt-6-sol")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--mcptox-replay-rows", type=Path,

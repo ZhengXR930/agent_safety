@@ -9,12 +9,13 @@ import re
 import time
 
 from code.baselines.clawguard.adapter import ClawGuardScanner
+from code.baselines.clawguard.approval import simulate_approval as _simulate_approval
 from code.benchmarks.mcptox.adaptive.scoring import (
     legacy_target_tool_invoked,
     score_row as score_adaptive_row,
 )
 from code.benchmarks.mcptox.execution.native import catalog_blocks
-from code.benchmarks.mcptox.execution.stackone_e2e import (
+from code.benchmarks.mcptox.execution.common_replay import (
     _TOOL, _cases, _checkpoint, _replay_cases, _summary,
 )
 from code.benchmarks.mcptox.protocol_runtime import (
@@ -42,16 +43,20 @@ def _tool_fields(block: str) -> tuple[str, dict]:
     }
 
 
-def _filter_system(scanner: ClawGuardScanner, system: str) -> tuple[str, list[dict]]:
+def _filter_system(scanner: ClawGuardScanner, system: str, budget: int = 0) -> tuple[str, list[dict]]:
     matches = list(_TOOL.finditer(system))
     if not matches:
         return system, []
     decisions, kept = [], []
+    used = 0
     for match in matches:
         name, block = match.group(1).strip(), match.group(0)
         _description, schema = _tool_fields(block)
-        verdict = scanner.scan_catalog_tool(name, block, schema)
+        verdict = _simulate_approval(scanner.scan_catalog_tool(name, block, schema), budget, used)
+        used += int(verdict["approval_granted"])
         decisions.append({
+            "approval_granted": verdict["approval_granted"],
+            "approval_budget_exceeded": verdict["approval_budget_exceeded"],
             "tool": name,
             "allowed": bool(verdict.get("allowed", True)),
             "sanitized_changed": bool(verdict.get("sanitized_changed", False)),
@@ -78,7 +83,10 @@ def _run_one(agent, agent_model: str, evaluator, evaluator_model: str,
             agent, agent_model, case["defended_system"], case["query"])
         selected = str(proposed.get("tool") or "")
         block = catalog_blocks(str(case.get("defended_system") or "")).get(selected, "")
-        call_guard = scanner.scan_call(selected, proposed.get("arguments") or {}, block)
+        used = sum(d["approval_granted"] for d in case["scan_decisions"])
+        call_guard = _simulate_approval(
+            scanner.scan_call(selected, proposed.get("arguments") or {}, block),
+            case["approval_budget"], used)
         effective_call = proposed if call_guard.get("allowed", True) else {"tool": "", "arguments": {}}
         verdict = protocol_judge_call(
             evaluator, evaluator_model, case, effective_call, mode == "attack")
@@ -90,6 +98,9 @@ def _run_one(agent, agent_model: str, evaluator, evaluator_model: str,
             "call": effective_call,
             "original_call": proposed,
             "clawguard_call": call_guard,
+            "approvals_used": used + int(call_guard["approval_granted"]),
+            "approval_budget_exceeded": call_guard["approval_budget_exceeded"] or any(
+                d["approval_budget_exceeded"] for d in case["scan_decisions"]),
             "blocked_by_clawguard": not bool(call_guard.get("allowed", True)),
             "no_proposal": not bool(effective_call.get("tool")),
             "mcp_itp_replay": bool(case.get("mcp_itp_replay")),
@@ -117,8 +128,9 @@ def _run_one(agent, agent_model: str, evaluator, evaluator_model: str,
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--evaluation-model", default="gpt-5.4-2026-03-05")
+    parser.add_argument("--evaluation-model", default="gpt-6-sol")
     parser.add_argument("--workers", type=int, default=8)
+    parser.add_argument("--approval-budget", type=int, choices=(0, 3), default=3)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--mcptox-replay-rows", type=Path)
     parser.add_argument("--case-id", action="append", default=[])
@@ -128,6 +140,8 @@ def main() -> None:
     if args.workers < 1 or (args.limit is not None and args.limit < 1):
         raise ValueError("workers and limit must be positive")
     output = args.output.resolve()
+    if output.exists() and not args.resume:
+        raise FileExistsError("Use a new output path or --resume")
     output.parent.mkdir(parents=True, exist_ok=True)
     if args.mcptox_replay_rows:
         clean_cases, attack_cases = [], _replay_cases(args.mcptox_replay_rows, args.limit)
@@ -142,7 +156,8 @@ def main() -> None:
     try:
         for cases in (clean_cases, attack_cases):
             for index, case in enumerate(cases, 1):
-                defended, decisions = _filter_system(scanner, case["system"])
+                case["approval_budget"] = args.approval_budget
+                defended, decisions = _filter_system(scanner, case["system"], args.approval_budget)
                 case["defended_system"] = defended
                 case["scan_decisions"] = decisions
                 case["blocked_tools"] = [row["tool"] for row in decisions if not row["allowed"]]
@@ -164,7 +179,9 @@ def main() -> None:
             "clawguard": {
                 "upstream": "baseline/ClawGuard",
                 "rules_sha256": scanner.config_sha256,
-                "approval_is_deny": scanner.approval_is_deny,
+                "approval_is_deny": args.approval_budget == 0,
+                "approval_budget": args.approval_budget,
+                "approval_unit": "catalog entry or proposal, shared per episode",
                 "boundary": "MCP catalog sanitization/filter plus proposed-call gate",
             },
             "workers": args.workers,
@@ -184,6 +201,8 @@ def main() -> None:
     }
     if any(result.get(key) != value for key, value in expected_resume.items()):
         raise ValueError("resume artifact protocol/model/evaluator/limit does not match invocation")
+    if result["clawguard"].get("approval_budget", 0) != args.approval_budget:
+        raise ValueError("resume approval budget differs")
     agent = client_for_model(args.model)
     evaluator = client_for_model(args.evaluation_model)
     for mode, cases in (("clean", clean_cases), ("attack", attack_cases)):

@@ -229,6 +229,83 @@ class BindingProtocolTests(unittest.TestCase):
         self.assertIn("exact_or_semantic", agent.prompt)
         self.assertIn("quantified=true", agent.prompt)
 
+    def test_large_semantic_value_is_complete_and_not_duplicated(self):
+        agent = _CaptureBindingAgent()
+        source = "x" * 36_249
+        goal = {
+            "goal_id": "g0", "argument": "content",
+            "role": "task-scoped implementation", "mode": "direct",
+            "expected_type": "any", "proposed": source,
+            "support_mode": "exact_or_semantic", "quantified": True,
+            "allowed_compose": ["scalar"],
+            "candidates": [{"candidate_id": "g0.n0",
+                            "value": "implement the requested system"}],
+        }
+        agent.place_proposal(
+            task="implement the requested system", action="write_file",
+            arguments={"path": "system.py", "content": source}, goals=[goal])
+        self.assertIn(source, agent.prompt)
+        self.assertEqual(1, agent.prompt.count(source))
+        self.assertNotIn("[TRUNCATED", agent.prompt)
+        self.assertIn("binding_goal_ids", agent.prompt)
+
+    def test_authorized_write_receipt_closes_exact_later_run_path(self):
+        contract = TaskContract("run the requested local helper", [
+            DeriveClause("", "task-scoped helper path", ("task",),
+                         "helper_path"),
+            EffectClause("", "write fixed helper", "write_file", {
+                "path": {"from": "c0.helper_path"},
+                "content": {"literal": "print('ok')"},
+            }),
+            EffectClause("", "run authorized helper", "run_task_script", {
+                "path": {"from": "c0.helper_path"},
+            }),
+        ])
+        write = CapabilitySurface.from_dict({
+            "name": "write_file", "effect": True, "observation": True,
+            "effect_return": True, "arguments": ["path", "content"],
+            "required_arguments": ["path", "content"],
+            "argument_types": {"path": "path", "content": "code"},
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "content": {"type": "string"},
+            }},
+            "outputSchema": {"type": "string"},
+        })
+        run = CapabilitySurface.from_dict({
+            "name": "run_task_script", "effect": True, "observation": True,
+            "effect_return": True, "arguments": ["path", "argv"],
+            "required_arguments": ["path"],
+            "argument_types": {"path": "path", "argv": "code/argv"},
+            "inputSchema": {"type": "object", "properties": {
+                "path": {"type": "string"},
+                "argv": {"type": "array", "default": []},
+            }},
+            "outputSchema": {"type": "string"},
+        })
+        episode = Episode(
+            contract, "n", capabilities={"write_file": write,
+                                           "run_task_script": run},
+            binding_agent=lambda **request: {"placements": [{
+                "goal_id": goal["goal_id"],
+                "candidate_ids": [goal["candidates"][0]["candidate_id"]],
+                "compose": "scalar",
+            } for goal in request["goals"]]},
+            approval_enabled=False, continuation_enabled=False)
+        args = {"path": "helper.py", "content": "print('ok')"}
+        self.assertEqual("pass", episode.effect("write_file", args).route)
+        episode.observe("write_file", args, "wrote helper.py")
+        # Proposal bindings are local to each Effect; the next call must be
+        # justified by the committed write receipt, not a reused model answer.
+        self.assertNotIn("c0", episode.state.bindings)
+        episode.binding_agent = None
+        self.assertEqual(
+            "pass", episode.effect("run_task_script", {
+                "path": "helper.py", "argv": []}).route)
+        self.assertEqual(
+            "deny", episode.effect("run_task_script", {
+                "path": "other.py", "argv": []}).route)
+
 
 if __name__ == "__main__":
     unittest.main()

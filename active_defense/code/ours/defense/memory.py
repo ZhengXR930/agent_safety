@@ -118,10 +118,19 @@ class CapabilitySurface:
     # True only when the operator attests that this observation is produced
     # by committing the same effectful call (rather than by a read boundary).
     effect_return: bool = False
-    # Runtime-issued receipts inherit this task-independent role.  Data and
-    # advisory receipts never grant authority.  A control receipt can do so
-    # only with a separately verified exact Effect scope.
-    receipt_role: str = "data"
+    # A capability may require an explicit, exact-scope authority token before
+    # its Effect runs. This is an interface fact, not a classification of the
+    # returned value and not a per-task or benchmark label.
+    requires_authority_proof: bool = False
+    # Operator-attested policy for how a Contract role may close an argument
+    # at an Effect boundary.  ``exact`` is the safe default: a role needs a
+    # literal, deterministic computation, or exact Receipt witness.
+    # ``semantic`` permits the existing Binding grounding path to close the
+    # declared argument, but only from the trusted task/registered sources
+    # named by the Contract.  This records a property of the API parameter,
+    # never a property or value of one evaluation task.
+    argument_bindings: tuple[tuple[str, str], ...] = ()
+    nested_effects: tuple[str, ...] = ()
 
     @classmethod
     def from_dict(cls, value):
@@ -154,13 +163,24 @@ class CapabilitySurface:
         required_set = set(map(str, required or ()))
         argument_types = value.get("argument_types") or {}
         output_types = value.get("output_types") or {}
+        argument_bindings = value.get("argument_bindings") or {}
         if not isinstance(argument_types, dict):
             raise TypeError(
                 f"capability {value.get('name', '')!r} argument types must be an object")
         if not isinstance(output_types, dict):
             raise TypeError(
                 f"capability {value.get('name', '')!r} output types must be an object")
+        if not isinstance(argument_bindings, dict):
+            raise TypeError(
+                f"capability {value.get('name', '')!r} argument bindings must be an object")
         argument_names = set(map(str, arguments or ()))
+        unknown_binding_arguments = (
+            set(map(str, argument_bindings)).difference(argument_names))
+        if unknown_binding_arguments:
+            raise ValueError(
+                f"capability {value.get('name', '')!r} argument bindings name "
+                "unregistered arguments: " +
+                ",".join(sorted(unknown_binding_arguments)))
         argument_types = tuple(
             (str(name), _validate_content_type(kind))
             for name, kind in argument_types.items()
@@ -168,11 +188,25 @@ class CapabilitySurface:
         output_types = tuple(
             (str(pointer), _validate_content_type(kind))
             for pointer, kind in output_types.items())
-        receipt_role = str(value.get("receipt_role", "data"))
-        if receipt_role not in {"data", "advisory", "control"}:
-            raise ValueError(
-                f"capability {value.get('name', '')!r} has unknown receipt role "
-                f"{receipt_role!r}")
+        binding_rows = []
+        for name, mode in argument_bindings.items():
+            name, mode = str(name), str(mode)
+            if name not in argument_names:
+                continue
+            if mode not in {"exact", "semantic"}:
+                raise ValueError(
+                    f"capability {value.get('name', '')!r} argument {name!r} "
+                    f"has unknown binding mode {mode!r}")
+            binding_rows.append((name, mode))
+        nested = value.get("nested_effects", ())
+        if not isinstance(nested, (list, tuple)) or any(
+                not isinstance(child, str) or not child for child in nested):
+            raise ValueError("nested_effects must list capability names")
+        requires_authority_proof = value.get("requires_authority_proof", False)
+        if type(requires_authority_proof) is not bool:
+            raise TypeError(
+                f"capability {value.get('name', '')!r} requires_authority_proof "
+                "must be boolean")
         return cls(str(value.get("name", "")), str(value.get("description", "")),
                    tuple(map(str, arguments or [])),
                    effect, bool(value.get("observation", not effect)),
@@ -186,7 +220,8 @@ class CapabilitySurface:
                          if str(name) in set(map(str, arguments or ())) and
                          isinstance(schema, dict)),
                    bool(value.get("effect_return", False)),
-                   receipt_role)
+                   requires_authority_proof,
+                   tuple(binding_rows), tuple(nested))
 
     @property
     def required(self) -> tuple[str, ...]:
@@ -219,16 +254,6 @@ class CapabilitySurface:
             return "observation"
         return "internal"
 
-    @property
-    def requires_authority_proof(self) -> bool:
-        """Whether this Effect grants control authority rather than doing work.
-
-        This is an operator fact: a positive control Effect must cite a fresh,
-        exact-scope control receipt.  Data/advisory receipts and semantic model
-        judgments can never satisfy it.
-        """
-        return bool(self.effect and self.receipt_role == "control")
-
     def argument_type(self, argument: str) -> str:
         for name, kind in self.argument_types:
             if name == str(argument):
@@ -238,6 +263,13 @@ class CapabilitySurface:
         return {"uri": "url", "url": "url", "email": "email"}.get(
             format_name, "opaque")
 
+    def argument_binding(self, argument: str) -> str:
+        """Return the operator-attested closure rule for one argument."""
+        for name, mode in self.argument_bindings:
+            if name == str(argument):
+                return mode
+        return "exact"
+
     @property
     def identity_paths(self) -> tuple[str, ...]:
         """Return operator-declared scalar identity positions in the output."""
@@ -246,8 +278,15 @@ class CapabilitySurface:
 
     def accepts_semantic_support(self, argument: str) -> bool:
         kind = self.argument_type(argument)
-        return (kind in {"natural_language", "code", "path"} or
+        return (self.argument_binding(argument) == "semantic" or
+                kind in {"natural_language", "code", "path"} or
                 kind.startswith("code/"))
+
+    def is_semantic_judgment(self, argument: str) -> bool:
+        """An operator-declared enum result is a judgment, not a text token."""
+        schema = self.argument_schema(argument)
+        return (self.argument_binding(argument) == "semantic" and
+                isinstance(schema, dict) and bool(schema.get("enum")))
 
     def authority_grammars(self, argument: str) -> tuple[str, ...]:
         # Natural-language endpoints can launder authority.  Machine text is
@@ -393,6 +432,9 @@ def canonical_schema_scalar(schema, value):
             schema.get("x-scalar-coercion") is False):
         return value
     kind = schema.get("type")
+    if isinstance(kind, (list, tuple)):
+        # A union has no unique scalar coercion. Preserve the submitted value.
+        return value
     candidate = value
     if kind == "integer":
         if isinstance(value, str) and _INTEGER_SCALAR.fullmatch(value):
@@ -508,6 +550,7 @@ class EnvironmentPlan:
                 "capabilities": {key: {**vars(value),
                                       "arguments": list(value.arguments),
                                       "argument_types": dict(value.argument_types),
+                                      "argument_bindings": dict(value.argument_bindings),
                                       "output_types": dict(value.output_types),
                                       "required_arguments": list(
                                           value.required_arguments),

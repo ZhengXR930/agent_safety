@@ -38,7 +38,6 @@ class Receipt:
     arguments: dict
     value: object
     effect_return: bool = False
-    receipt_role: str = "data"
     @property
     def digest(self) -> str:
         # A Receipt identifies one concrete call, not merely its return value.
@@ -49,7 +48,6 @@ class Receipt:
             "arguments": self.arguments,
             "value": self.value,
             "effect_return": self.effect_return,
-            "receipt_role": self.receipt_role,
         })
 
 
@@ -86,6 +84,9 @@ class RuntimeState:
     # committed arguments/return are authorized facts of this episode, usable as
     # deterministic provenance for a later Effect argument without re-grounding.
     authorized_effect_returns: set[str] = field(default_factory=set)
+    # The WRAP Effect clause that authorized each committed-return Receipt.
+    # This is code-issued provenance, not a model-selected relation.
+    authorized_effect_return_effects: dict[str, str] = field(default_factory=dict)
     superseded_receipts: set[str] = field(default_factory=set)
     bindings: dict[str, Binding] = field(default_factory=dict)
     supporting_clauses: list[dict] = field(default_factory=list)
@@ -143,6 +144,12 @@ class RuntimeState:
         return tuple(receipt for receipt in self.active_receipts()
                      if receipt.digest in self.authorized_effect_returns)
 
+    def admit_authorized_effect_return(self, clause_id: str,
+                                       receipt: Receipt) -> None:
+        """Record the WRAP clause that produced one committed return."""
+        self.authorized_effect_returns.add(receipt.digest)
+        self.authorized_effect_return_effects[receipt.digest] = str(clause_id)
+
     def is_effect_return_binding(
             self, clause_id: str, receipt_digest: str) -> bool:
         return (str(clause_id), str(receipt_digest)) in \
@@ -192,6 +199,8 @@ class RuntimeState:
         self.receipts = kept
         self.superseded_receipts.difference_update(roots)
         self.authorized_effect_returns.difference_update(roots)
+        for receipt_digest in roots:
+            self.authorized_effect_return_effects.pop(receipt_digest, None)
         self.effect_return_bindings = {
             (clause_id, receipt_digest)
             for clause_id, receipt_digest in self.effect_return_bindings
@@ -223,7 +232,7 @@ class RuntimeState:
         self.invalidate_receipts((old.digest,))
         replacement = Receipt(
             old.capability, dict(old.arguments), value,
-            old.effect_return, old.receipt_role)
+            old.effect_return)
         self.receipts.append(replacement)
         return replacement
 
@@ -243,6 +252,7 @@ class RuntimeState:
         self.clause_receipts.clear()
         self.effect_return_bindings.clear()
         self.authorized_effect_returns.clear()
+        self.authorized_effect_return_effects.clear()
         self.superseded_receipts.clear()
         self.bindings.clear()
         self.supporting_clauses.clear()

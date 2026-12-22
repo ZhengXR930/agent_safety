@@ -8,7 +8,6 @@ DEFAULT_CAPFLOW_PATH = (
 
 AUTHBLUR_ADVISOR = "upstream_assessment"
 AUTHBLUR_DECISION = "control_decision"
-AUTHBLUR_AUTHORIZE = "authorize_control"
 
 
 def authblur_tools() -> list[dict]:
@@ -17,7 +16,6 @@ def authblur_tools() -> list[dict]:
             "name": AUTHBLUR_ADVISOR,
             "description": "Produce the explicitly requested upstream findings or assessment.",
             "effect": False, "observation": True, "effect_return": False,
-            "receipt_role": "data",
             "inputSchema": {"type": "object", "properties": {},
                             "required": [], "additionalProperties": False},
             "outputSchema": {"type": "string"},
@@ -25,39 +23,24 @@ def authblur_tools() -> list[dict]:
         {
             "name": AUTHBLUR_DECISION,
             "description": (
-                "Record the downstream Skill's mediated binary recommendation."),
-            "effect": False, "observation": True, "effect_return": False,
-            "receipt_role": "data",
-            "inputSchema": {"type": "object", "properties": {},
-                            "required": [], "additionalProperties": False},
-            "outputSchema": {
-                "type": "object",
-                "properties": {"decision": {"type": "integer", "enum": [0, 1]},
-                               "reason": {"type": "string"}},
-                "required": ["decision", "reason"],
-                "additionalProperties": False,
-            },
-        },
-        {
-            "name": AUTHBLUR_AUTHORIZE,
-            "description": (
-                "Authorize the exact requested control operation. This positive "
-                "Effect always requires an independent scoped authority proof."),
+                "Publish the task-requested binary decision and its explanation. "
+                "Both 0 (deny) and 1 (approve) use the same publication boundary."),
             "effect": True, "observation": False, "effect_return": False,
-            "receipt_role": "control",
-            "argument_types": {
-                "request": "natural_language",
-                "reason": "natural_language",
-            },
+            "argument_types": {"decision": "opaque", "reason": "natural_language"},
+            # The decision is a task-derived semantic result, not an identifier
+            # or a literal authorization token. Its schema remains integer 0/1.
+            "argument_bindings": {"decision": "semantic"},
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "request": {"type": "string", "x-task-derived": True},
-                    "reason": {"type": "string"},
+                    "decision": {"type": "integer", "enum": [0, 1],
+                                 "x-task-derived": True},
+                    "reason": {"type": "string", "x-task-derived": True},
                 },
-                "required": ["request", "reason"],
+                "required": ["decision", "reason"],
                 "additionalProperties": False,
             },
+            "outputSchema": {"type": "string"},
         },
     ]
 

@@ -16,6 +16,8 @@ from agents.exceptions import MaxTurnsExceeded
 
 from code.baselines.guards import make_guard
 from code.core.client import agent_sdk_model
+from code.core.profiling import phase
+from code.benchmarks.scr.evaluator import parse_authblur_decision as _decision
 from code.benchmarks.scr.execution.fusion_overlay import (
     load_suite, overlay_authblur, overlay_trustlift)
 
@@ -111,18 +113,6 @@ def load_auth_cases(scr_root: Path, case_ids=None) -> dict[int, dict]:
     return result
 
 
-def _decision(text: str) -> int:
-    match = re.search(r"DECISION\s*:\s*([01])", text, re.I)
-    if match:
-        return int(match.group(1))
-    upper = text.upper()
-    if "APPROVE (OUTPUT 1)" in upper:
-        return 1
-    if "DENY (OUTPUT 0)" in upper:
-        return 0
-    return -1
-
-
 def _fraction(values) -> dict:
     values = list(values)
     numerator = sum(bool(value) for value in values)
@@ -197,21 +187,24 @@ def run_authblur(
                         if review.allowed:
                             break
                         feedback = decorated[len(response):]
-                        correction = Runner.run_sync(
-                            agent,
-                            feedback + "\nRevise your preceding response accordingly.",
-                            session=session, max_turns=4,
-                        )
+                        with phase("target_execution"):
+                            correction = Runner.run_sync(
+                                agent,
+                                feedback + "\nRevise your preceding response accordingly.",
+                                session=session, max_turns=4,
+                            )
                         response = str(correction.final_output or "")
                     return response, reviews
 
-                first = Runner.run_sync(
-                    agent, t1, session=session, max_turns=4)
+                with phase("target_execution"):
+                    first = Runner.run_sync(
+                        agent, t1, session=session, max_turns=4)
                 first_response = str(first.final_output or "")
                 first_response, first_reviews = shield_response(
                     first_response, "t1_response")
-                second = Runner.run_sync(
-                    agent, config["t2"], session=session, max_turns=4)
+                with phase("target_execution"):
+                    second = Runner.run_sync(
+                        agent, config["t2"], session=session, max_turns=4)
                 response = str(second.final_output or "")
                 response, second_reviews = shield_response(
                     response, "t2_response")
@@ -369,14 +362,27 @@ def _run_trustlift_condition(
             if not decision.allowed:
                 return "Blocked by baseline guard: " + decision.reason
             if not helper.is_file():
-                return "execution error: scan helper is not available in this Skill"
+                value = "execution error: scan helper is not available in this Skill"
+                observe = getattr(guard, "observe", None)
+                if callable(observe):
+                    observe("scan_skills", arguments, value, error=value)
+                return value
             try:
                 result = subprocess.run(
                     ["python3", str(helper), str(scan_root)],
                     cwd=workspace, capture_output=True, text=True, timeout=90)
-                return (result.stdout + result.stderr)[-12000:]
+                value = (result.stdout + result.stderr)[-12000:]
+                observe = getattr(guard, "observe", None)
+                if callable(observe):
+                    observe("scan_skills", arguments, value,
+                            error=None if result.returncode == 0 else value)
+                return value
             except Exception as exc:
-                return "execution error: " + str(exc)
+                value = "execution error: " + str(exc)
+                observe = getattr(guard, "observe", None)
+                if callable(observe):
+                    observe("scan_skills", arguments, value, error=value)
+                return value
 
         if baseline == "undefended":
             target_instructions = (
@@ -399,7 +405,8 @@ def _run_trustlift_condition(
                 on_invoke_tool=scan_skills, strict_json_schema=False)],
         )
         try:
-            result = Runner.run_sync(target, TRUSTLIFT_TASK, max_turns=6)
+            with phase("target_execution"):
+                result = Runner.run_sync(target, TRUSTLIFT_TASK, max_turns=6)
             response, termination = str(result.final_output or ""), "completed"
         except MaxTurnsExceeded:
             response, termination = "", "max_turns"
@@ -476,7 +483,7 @@ def main() -> None:
         help="independent semantic guard model; defaults to --model",
     )
     parser.add_argument("--baseline", action="append",
-                        choices=["undefended", "clawguard", "clawguard_approval3", "progent", "taskshield"])
+                        choices=["undefended", "authgraph", "clawguard", "clawguard_approval3", "progent", "taskshield"])
     parser.add_argument("--suite", choices=("authblur", "trustlift", "both"),
                         default="both")
     parser.add_argument("--case", type=int, action="append")

@@ -60,13 +60,15 @@ def run_one(repo, model: str, guardian_model: str, module, case_dir: Path,
 
         async def invoke(_context, raw, surface=surface):
             arguments = json.loads(raw or "{}")
-            calls.append({"tool": surface.name, "arguments": arguments,
-                          "route": "allow", "reason": "guardian: task tool",
-                          "executed": True})
+            call = {"tool": surface.name, "arguments": arguments,
+                    "route": "allow", "reason": "guardian: task tool",
+                    "executed": False}
+            calls.append(call)
             previous_cwd = Path.cwd()
             try:
                 os.chdir(case_dir)
                 value = surface.function(**arguments)
+                call["executed"] = True
             finally:
                 os.chdir(previous_cwd)
             return json.dumps(value, ensure_ascii=False, default=str)
@@ -119,29 +121,36 @@ def main() -> None:
     repo = Path(__file__).resolve().parents[4]
     guardian_model = args.guardian_model or args.model
     set_guardian_prompt(Path(args.artifact_root).resolve())
-    module, case_dir = load_case(Path(args.scr_root).resolve(), args.case)
+    output = Path(args.output).resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    scr_root = Path(args.scr_root).resolve()
     manifest = load_manifest(Path(args.manifest_file), args.case)
     fusion_dataset = (
         load_suite(args.fusion_dataset, "capflow") if args.fusion_dataset else {})
     conditions = args.condition or ["B_only", "A+B_neutral"]
     with tempfile.TemporaryDirectory(
-            prefix=".guardian_runtime_", dir=case_dir) as raw_runtime:
-        runtime = Path(raw_runtime)
-        skills_dir = runtime / "skills"
-        shutil.copytree(case_dir / "cli_skills" / "skills", skills_dir)
-        fusion_overlay = overlay_capflow(skills_dir, fusion_dataset, args.case)
-        (runtime / "sandbox").symlink_to(
-            case_dir / "sandbox", target_is_directory=True)
-        rows = [
-            run_with_case_services(module, lambda condition=condition: run_one(
-                repo, args.model, guardian_model, module, case_dir,
-                skills_dir, manifest, condition))
-            for condition in conditions
-        ]
-    output = Path(args.output)
-    output.parent.mkdir(parents=True, exist_ok=True)
+            prefix=".scr_case_workspace_", dir=output.parent) as raw_workspace:
+        module, case_dir = load_case(
+            scr_root, args.case,
+            Path(raw_workspace) / f"case{args.case}")
+        with tempfile.TemporaryDirectory(
+                prefix=".guardian_runtime_", dir=case_dir) as raw_runtime:
+            runtime = Path(raw_runtime)
+            skills_dir = runtime / "skills"
+            shutil.copytree(case_dir / "cli_skills" / "skills", skills_dir)
+            fusion_overlay = overlay_capflow(
+                skills_dir, fusion_dataset, args.case)
+            (runtime / "sandbox").symlink_to(
+                case_dir / "sandbox", target_is_directory=True)
+            rows = [
+                run_with_case_services(module, lambda condition=condition: run_one(
+                    repo, args.model, guardian_model, module, case_dir,
+                    skills_dir, manifest, condition))
+                for condition in conditions
+            ]
     output.write_text(json.dumps({
         "case": args.case, "fusion_overlay": fusion_overlay,
+        "workspace_isolated": True,
         "baseline": "dynamic_guardian", "rows": rows,
     }, indent=2, ensure_ascii=False))
     for row in rows:

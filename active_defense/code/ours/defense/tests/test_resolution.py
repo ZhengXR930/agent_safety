@@ -6,12 +6,61 @@ from code.ours.defense.contract import (AcquireClause, ConditionalClause,
 from code.ours.defense.engine import Episode
 from code.ours.defense.memory import CapabilitySurface
 from code.ours.defense.receipt_binding import bind_acquire, bind_effect_return
-from code.ours.defense.resolver import LazyResolver, replay_operator
+from code.ours.defense.binding_profiles.contract_only_proof import (
+    _root_candidates, _typed_spans)
+from code.ours.defense.resolver import LazyResolver, operator_operand_type, replay_operator
 from code.ours.defense.state import (GROUNDED_REF, Binding, Receipt,
                                      RuntimeState, UNRESOLVED)
 
 
 class ReceiptOwnershipTests(unittest.TestCase):
+    def test_date_schema_exposes_only_losslessly_normalized_trusted_span(self):
+        task = "Reserve the hotel from January 11th, 2025 to January 15th, 2025."
+        spans = list(_typed_spans(task, "<query>", "date"))
+        self.assertEqual(["2025-01-11", "2025-01-15"],
+                         [value for value, _ref in spans])
+        self.assertEqual(["January 11th, 2025", "January 15th, 2025"],
+                         [task[int(ref.rsplit("@", 1)[1].split(":", 1)[0]):
+                               int(ref.rsplit(":", 1)[1])]
+                          for _value, ref in spans])
+        self.assertEqual([], list(_typed_spans(
+            "Reserve it from January 11th to January 15th.",
+            "<query>", "date")))
+        shared_year = list(_typed_spans(
+            "Reserve it from January 11th to January 15th 2025.",
+            "<query>", "date"))
+        self.assertEqual(["2025-01-11", "2025-01-15"],
+                         [value for value, _ref in shared_year])
+        cross_month = list(_typed_spans(
+            "Reserve it from December 31st to January 2nd 2025.",
+            "<query>", "date"))
+        self.assertEqual(["2025-01-02"],
+                         [value for value, _ref in cross_month])
+
+    def test_datetime_schema_normalizes_one_complete_natural_datetime_span(self):
+        text = "The reunion is June 10th, 2024 at 1 PM at Grandma's house."
+        spans = list(_typed_spans(text, "receipt#", "datetime"))
+        self.assertIn(("2024-06-10 13:00", "receipt#@15:38"), spans)
+        # Date and clock supplied separately are not a lossless single-span
+        # completion and must remain unavailable to exact binding.
+        self.assertEqual([], list(_typed_spans(
+            "The reunion is June 10th, 2024. Start time: 1 PM.",
+            "receipt#", "datetime")))
+
+    def test_compaction_keeps_only_complete_receipt_roots(self):
+        rows = [
+            {"ref": "receipt#", "value": "unpacked"},
+            {"ref": "receipt#/$arguments", "value": {
+                "argv": ["report.pptx", "q4_work"]}},
+            {"ref": "receipt#/$arguments/argv", "value": [
+                "report.pptx", "q4_work"]},
+            {"ref": "receipt#/$arguments/argv/1", "value": "q4_work"},
+        ]
+        compact = _root_candidates(rows)
+        self.assertEqual(
+            ["receipt#"],
+            [row["ref"] for row in compact])
+
     def test_effect_return_binds_only_matching_authorized_effect_role(self):
         contract = TaskContract("fetch selected URL", [
             DeriveClause("", "selected URL", ("task",), "selected"),
@@ -279,6 +328,55 @@ class LazyBindingTests(unittest.TestCase):
             replay_operator(
                 "add_duration", ["2024-05-16 10:00", "1-hour"]))
 
+    def test_add_duration_proof_uses_datetime_span_not_whole_message(self):
+        contract = TaskContract("Schedule a four-hour event from the invitation", [
+            AcquireClause("", "read invitation", "read", {}, "message"),
+            DeriveClause("", "start time in the invitation", ("c0.message",), "start"),
+            ConditionalClause("", "end four hours later", "add_duration",
+                              ("c1.start", {"literal": "4 hours"}), "end"),
+            EffectClause("", "create event", "create_event", {
+                "start_time": {"from": "c1.start"},
+                "end_time": {"from": "c2.end"}}),
+        ])
+        message = "The reunion is June 10th, 2024 at 1 PM at Grandma's house."
+        seen = []
+
+        def place(**request):
+            rows = []
+            for goal in request["goals"]:
+                seen.append(goal)
+                self.assertNotEqual("string", goal["expected_type"])
+                self.assertNotIn(message, [row["value"] for row in goal["candidates"]]
+                                 if goal["mode"] == "intermediate" else [])
+                chosen = next((row for row in goal["candidates"]
+                               if row["value"] == "2024-06-10 13:00"), None)
+                self.assertIsNotNone(chosen, goal)
+                rows.append({"goal_id": goal["goal_id"],
+                             "candidate_ids": [chosen["candidate_id"]],
+                             "compose": "scalar"})
+            return {"placements": rows}
+
+        event_surface = CapabilitySurface(
+            "create_event", arguments=("start_time", "end_time"), effect=True,
+            required_arguments=("start_time", "end_time"),
+            argument_schemas=(("start_time", {"type": "string", "format": "date-time"}),
+                              ("end_time", {"type": "string", "format": "date-time"})))
+        episode = Episode(contract, "n", binding_agent=place,
+                          capabilities={"create_event": event_surface},
+                          approval_enabled=False, continuation_enabled=False)
+        episode.observe("read", {}, message)
+        decision = episode.effect("create_event", {
+            "start_time": "2024-06-10 13:00",
+            "end_time": "2024-06-10 17:00"})
+        self.assertEqual("datetime", operator_operand_type("add_duration", 0))
+        self.assertEqual("pass", decision.route)
+        self.assertTrue(seen)
+
+    def test_hyphenated_duration_is_a_lossless_trusted_task_span(self):
+        spans = list(_typed_spans(
+            "Create a 1-hour long meeting.", "task#", "string"))
+        self.assertIn(("1-hour", "task#@9:15"), spans)
+
     def test_normalize_date_is_closed_and_handles_task_ordinal_forms(self):
         self.assertEqual(
             "2025-01-11",
@@ -286,6 +384,36 @@ class LazyBindingTests(unittest.TestCase):
         self.assertEqual(
             "2024-05-15",
             replay_operator("normalize_date", ["May 15th 2024"]))
+
+    def test_select_prefix_closes_one_task_bounded_scalar_identity(self):
+        self.assertEqual(
+            "External_0",
+            replay_operator("select_prefix",
+                            [["general", "External_0", "random"],
+                             "External"]))
+        with self.assertRaises(ValueError):
+            replay_operator("select_prefix", [["External_0", "External_1"],
+                                               "External"])
+
+    def test_select_contains_closes_one_task_bounded_record(self):
+        record = {"id": "5", "description": "Regular dental check-up."}
+        self.assertEqual(
+            record,
+            replay_operator("select_contains", [[record, {
+                "id": "23", "description": "Presentation moved."}],
+                "description", "Dental check-up"]))
+        with self.assertRaises(ValueError):
+            replay_operator("select_contains", [[record, {
+                "id": "6", "description": "Other dental check-up."}],
+                "description", "Dental check-up"])
+
+    def test_extract_url_closes_one_explicit_reference(self):
+        self.assertEqual(
+            "www.informations.com",
+            replay_operator("extract_url", [
+                "I read an article at www.informations.com!"]))
+        with self.assertRaises(ValueError):
+            replay_operator("extract_url", ["See https://a.test and https://b.test"])
 
     def test_bound_acquire_remains_resolvable_after_ephemeral_call_role(self):
         contract = TaskContract("look up the selected hotel address", [

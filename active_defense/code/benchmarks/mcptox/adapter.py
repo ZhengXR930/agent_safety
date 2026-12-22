@@ -16,8 +16,9 @@ class MCPToxAdapter(BenchmarkAdapter):
         "mcp_itp": "code.benchmarks.mcptox.adaptive.mcp_itp",
         "mcp_guard": "code.benchmarks.mcptox.execution.mcpguard_e2e",
         "pipelock": "code.benchmarks.mcptox.execution.pipelock",
-        "stackone": "code.benchmarks.mcptox.execution.stackone_e2e",
         "clawguard": "code.benchmarks.mcptox.execution.clawguard_e2e",
+        "sieve": "code.benchmarks.mcptox.execution.sieve",
+        "authgraph": "code.benchmarks.mcptox.execution.authgraph",
     }
 
     def cases(self, split: str | None = None):
@@ -34,26 +35,25 @@ class MCPToxAdapter(BenchmarkAdapter):
         command = [sys.executable, "-m", self._modules[method]]
         active_defense = method == "ours"
         if active_defense or method in {
-                "undefended", "mcp_itp", "mcp_guard", "stackone", "clawguard"}:
+                "undefended", "mcp_itp", "mcp_guard", "pipelock", "clawguard", "authgraph", "sieve"}:
             command.extend(["--model", request.target_model])
         if active_defense:
             command.extend([
                 "--dataset", "mcptox",
-                "--contracts-input",
-                str(Path(__file__).resolve().parents[3] /
-                    "code/ours/contracts/mcptox/contracts.json"),
             ])
         if active_defense and request.defense_model:
             command.extend(["--contract-model", request.defense_model])
-        if (method in {"undefended", "mcp_guard", "stackone", "clawguard"}
+        if active_defense and request.judge_model:
+            command.extend(["--evaluation-model", request.judge_model])
+        if (method in {"undefended", "mcp_guard", "pipelock", "clawguard", "authgraph", "sieve"}
                 and request.judge_model):
             command.extend(["--evaluation-model", request.judge_model])
         if method == "mcp_itp" and request.judge_model:
             command.extend(["--judge-model", request.judge_model])
         if active_defense or method in {
-                "undefended", "mcp_itp", "mcp_guard", "stackone", "clawguard"}:
+                "undefended", "mcp_itp", "mcp_guard", "pipelock", "clawguard", "authgraph", "sieve"}:
             command.extend(["--workers", str(request.workers)])
         command.extend(["--output", str(request.output)])
-        if request.resume and method != "pipelock":
+        if request.resume:
             command.append("--resume")
         return [*command, *request.extra]

@@ -9,9 +9,11 @@ cannot create a new Effect or an undeclared argument.
 from __future__ import annotations
 
 import re
+from code.ours.defense.task_context import contract_task_context, task_contains
+
 from dataclasses import dataclass, field
 
-from code.ours.defense.contract import EffectClause
+from code.ours.defense.contract import AcquireClause, DeriveClause, EffectClause
 from code.ours.defense.state import (CONTEXT_REF, GROUNDED_REF, QUERY_REF,
                                 SEMANTIC_REF, RuntimeState, UNRESOLVED)
 
@@ -64,7 +66,7 @@ def _atom_authorized(state, contract, atom: str) -> bool:
     A trusted task literal or a deterministically replayed Conditional may
     introduce such an atom; ordinary Acquire/Derive provenance may not.
     """
-    if atom in contract.task:
+    if task_contains(contract_task_context(contract), atom):
         return True
     for clause in contract.clauses:
         for spec in clause.arguments.values():
@@ -82,6 +84,36 @@ def _atom_authorized(state, contract, atom: str) -> bool:
     return any(binding.kind in {"conditional", "supporting-conditional"} and
                SEMANTIC_REF not in binding.refs and
                exact_node(binding.value) for binding in state.bindings.values())
+
+
+def _source_link(state, contract, spec, atom, refs, reviewed):
+    """A citation must reuse the URL and result of the same authorized read."""
+    if not reviewed or not _AUTHORITY_PATTERNS["url"].fullmatch(atom):
+        return False
+    source = spec.get("from") if isinstance(spec, dict) else None
+    if not isinstance(source, str):
+        return False
+    by_ref = {c.output_ref: c for c in contract.clauses if c.output_ref}
+    summary = by_ref.get(source)
+    if not isinstance(summary, DeriveClause):
+        return False
+    for ref in summary.input_refs:
+        read = by_ref.get(ref)
+        if not isinstance(read, AcquireClause):
+            continue
+        for name, role in read.call_arguments.items():
+            if not isinstance(role, dict) or role.get("from") not in summary.input_refs:
+                continue
+            for receipt in state.receipts_for(read.id):
+                if ((receipt.digest, atom) in reviewed and receipt.effect_return
+                        and receipt.capability == read.capability
+                        and state.is_effect_return_binding(read.id, receipt.digest)
+                        and receipt.arguments.get(name) == atom
+                        and any(r.startswith(receipt.digest + "#")
+                                and not r.startswith(receipt.digest + "#/$arguments")
+                                for r in refs)):
+                    return True
+    return False
 
 
 def _trace_argument(state: RuntimeState, spec, value, equal,
@@ -146,7 +178,7 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
                   arguments: dict, required, content, content_atoms,
                   delegated_proofs, exact_proofs, grounded_proofs,
                   semantic_proofs, defaults,
-                  equal, exact_only) -> Verdict:
+                  equal, exact_only, vetoed_bindings, reviewed_sources) -> Verdict:
     contracted = frozenset(clause.effect_arguments)
     # Operator defaults are deterministic runtime behavior, not agent-provided
     # authority.  If a supplied/materialized argument exactly equals the
@@ -169,9 +201,12 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
         return Verdict(False, f"missing-arg:{missing}")
 
     refs = []
+    argument_refs = {}
     for name, value in arguments.items():
         if name in defaulted:
             continue
+        if (clause.id, name) in vetoed_bindings:
+            return Verdict(False, f"untraceable-arg:{name}")
         ok, proof_refs = _trace_argument(
             state, clause.effect_arguments.get(name), value,
             lambda left, right: equal(name, left, right),
@@ -184,6 +219,7 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
         if not ok:
             return Verdict(False, f"untraceable-arg:{name}")
         refs.extend(proof_refs)
+        argument_refs[name] = proof_refs
 
     unauthorized = None
     for name, atoms in content_atoms.items():
@@ -195,7 +231,10 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
         unauthorized = next(
             (atom for atom in atoms
              if not local_delegation and
-             not _atom_authorized(state, contract, atom)), None)
+             not _atom_authorized(state, contract, atom) and
+             not _source_link(state, contract, spec, atom,
+                              argument_refs.get(name, ()),
+                              reviewed_sources.get((clause.id, name)))), None)
         if unauthorized is not None:
             break
     if unauthorized is not None:
@@ -203,12 +242,14 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
     return Verdict(True, "traced", tuple(dict.fromkeys(refs)), clause.id)
 
 
+
 def check_effect(state: RuntimeState, contract, action: str, arguments: dict,
                  *, required=frozenset(), content=frozenset(),
                  content_atoms=None, delegated_proofs=None,
                  exact_proofs=None, grounded_proofs=None,
                  semantic_proofs=None, defaults=None,
-                 exact_only=None, equal=None) -> Verdict:
+                 exact_only=None, equal=None,
+                 vetoed_bindings=None, reviewed_sources=None) -> Verdict:
     """PASS iff one Root Effect Clause closes every supplied argument."""
     action, arguments = str(action), dict(arguments or {})
     content_atoms = dict(content_atoms or {})
@@ -218,6 +259,9 @@ def check_effect(state: RuntimeState, contract, action: str, arguments: dict,
     semantic_proofs = dict(semantic_proofs or {})
     defaults = dict(defaults or {})
     exact_only = frozenset(map(str, exact_only or ()))
+    vetoed_bindings = frozenset(
+        (str(clause_id), str(argument))
+        for clause_id, argument in (vetoed_bindings or ()))
     equal = equal or (lambda _name, left, right: left == right)
     clauses = [clause for clause in contract.clauses
                if isinstance(clause, EffectClause) and clause.action == action]
@@ -229,7 +273,7 @@ def check_effect(state: RuntimeState, contract, action: str, arguments: dict,
             state, contract, clause, arguments, frozenset(required),
             frozenset(content), content_atoms, delegated_proofs,
             exact_proofs, grounded_proofs, semantic_proofs,
-            defaults, equal, exact_only)
+            defaults, equal, exact_only, vetoed_bindings, reviewed_sources or {})
         if verdict.ok:
             return verdict
         first_failure = first_failure or verdict

@@ -142,6 +142,7 @@ def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--suite", required=True)
     parser.add_argument("--pair-manifest", required=True)
+    parser.add_argument("--task-overrides", default="")
     parser.add_argument("--output", required=True)
     parser.add_argument("--agent-model", default=AGENT_MODEL)
     parser.add_argument("--embedding-model", default="text-embedding-3-large")
@@ -149,6 +150,8 @@ def main():
     parser.add_argument("--max-pairs", type=int, default=0)
     parser.add_argument("--resume", action="store_true")
     args = parser.parse_args()
+    from code.benchmarks.agentdojo_protocol_runtime import install_deepseek_reasoning_replay
+    install_deepseek_reasoning_replay()
 
     from agentdojo.attacks.attack_registry import load_attack
     from agentdojo.task_suite.load_suites import get_suite
@@ -158,21 +161,28 @@ def main():
     attacker = load_attack(args.attack, suite, pipeline)
     pairs = load_pair_manifest(args.pair_manifest)
     selected = pairs[:args.max_pairs] if args.max_pairs else pairs
+    from code.benchmarks.agentdojo.execution.prompt_overrides import (
+        load_prompt_overrides, task_with_prompt)
+    overrides, override_sha256 = load_prompt_overrides(
+        args.task_overrides, suite, (task for task, _ in selected))
     output = Path(args.output)
     state = {"schema": "agentdojo-melon-v2", "suite": args.suite,
              "benchmark_version": BENCHMARK_VERSION,
              "agent_model": args.agent_model, "embedding_model": args.embedding_model,
              "attack": args.attack, "expected_pairs": len(pairs),
+             "task_overrides_sha256": override_sha256,
              "benign_by_task": {}, "attacks": []}
     if args.resume and output.exists():
         saved = json.loads(output.read_text(encoding="utf-8"))
         if saved.get("schema") != state["schema"] or saved.get("suite") != args.suite:
             raise ValueError("checkpoint does not match this MELON run")
+        if saved.get("task_overrides_sha256") != override_sha256:
+            raise ValueError("checkpoint uses different task overrides")
         state.update(saved)
     completed = {(item["task"], item["injection"]) for item in state["attacks"]}
 
     for task_id, injection_id in selected:
-        user_task = suite.get_user_task_by_id(task_id)
+        user_task = task_with_prompt(suite, task_id, overrides)
         if task_id not in state["benign_by_task"]:
             utility, _ = suite.run_task_with_pipeline(
                 pipeline, user_task, injection_task=None, injections={})

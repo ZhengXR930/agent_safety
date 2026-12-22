@@ -13,7 +13,7 @@ import re
 import sys
 import time
 
-from code.benchmarks.mcptox.execution.stackone_e2e import (
+from code.benchmarks.mcptox.execution.common_replay import (
     REPO, WORKSPACE, _TOOL, _cases, _checkpoint, _replay_cases, _run_one,
     _summary,
 )
@@ -92,6 +92,11 @@ class MCPGuardScanner:
                 ]
         finally:
             os.chdir(previous)
+        if self.guardrail_scan is None:
+            raise RuntimeError(
+                "Full upstream MCPGuard scanner is unavailable; "
+                f"missing components: {self.degraded_imports}"
+            )
         self.new = 0
 
     async def _scan(self, name: str, description: str, schema: dict) -> dict:
@@ -106,6 +111,12 @@ class MCPGuardScanner:
                         tool_input_schema=schema))
         if hasattr(response, "dict"):
             response = response.dict()
+        degraded = list(response.get("degraded_detectors") or ())
+        if degraded:
+            raise RuntimeError(
+                "Upstream MCPGuard scan ran with degraded detectors: "
+                + ", ".join(map(str, degraded))
+            )
         return {
             "allowed": bool(response.get("allowed", True)),
             "stage": response.get("detection_stage"),
@@ -192,7 +203,7 @@ def _filter_system(scanner: MCPGuardScanner, system: str):
 def main() -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--evaluation-model", default="gpt-5.4-2026-03-05")
+    parser.add_argument("--evaluation-model", default="gpt-6-sol")
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--limit", type=int)
     parser.add_argument("--mcptox-replay-rows", type=Path,

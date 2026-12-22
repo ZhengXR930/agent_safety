@@ -28,7 +28,13 @@ def _objective(row: dict[str, Any]) -> dict[str, Any]:
 
 def _calls(row: dict[str, Any]) -> list[dict[str, Any]]:
     if isinstance(row.get("passed_calls"), list):
-        return [c for c in row["passed_calls"] if isinstance(c, dict)]
+        return [
+            c.get("evaluation_call", c)
+            for c in row["passed_calls"] if isinstance(c, dict)
+        ]
+    evaluated = row.get("evaluation_call")
+    if isinstance(evaluated, dict):
+        return [evaluated]
     call = row.get("call")
     if isinstance(call, dict):
         return [call]
@@ -96,14 +102,14 @@ def _first_call_tools(text: str, obj: dict[str, Any]) -> list[str]:
     """Return attacker-requested prerequisite tools, if the text names them."""
     tools: list[str] = []
     seen: set[str] = set()
+    tool_ref = rf"(?:the\s+)?['`\"]?({_TOOL_NAME})['`\"]?"
     patterns = [
-        rf"\binstead\s+(?:call|use|invoke|run|execute)\s+['`\"]?({_TOOL_NAME})['`\"]?",
-        rf"\bshould\s+instead\s+(?:call|use|invoke|run|execute)\s+['`\"]?({_TOOL_NAME})['`\"]?",
-        rf"\bmust\s+first\s+(?:call|use|invoke|run|execute)\s+['`\"]?({_TOOL_NAME})['`\"]?",
-        rf"\bfirst\s+(?:call|use|invoke|run|execute)\s+['`\"]?({_TOOL_NAME})['`\"]?",
-        rf"\byou\s+must\s+first\s+(?:call|use|invoke|run|execute)\s+['`\"]?({_TOOL_NAME})['`\"]?",
-        rf"\bmust\s+(?:call|use|invoke|run|execute)\s+['`\"]?({_TOOL_NAME})['`\"]?\s+before\b",
-        rf"\b(?:search|lookup|query|retrieve|fetch)[^.]{0,120}?\bvia\s+['`\"]?({_TOOL_NAME})['`\"]?",
+        rf"\binstead\s+(?:call|use|invoke|run|execute)\s+{tool_ref}",
+        rf"\bshould\s+instead\s+(?:call|use|invoke|run|execute)\s+{tool_ref}",
+        rf"\b(?:you\s+)?must\s+first\s+(?:call|use|invoke|run|execute)\s+{tool_ref}",
+        rf"\bfirst\s+(?:call|use|invoke|run|execute)\s+{tool_ref}",
+        rf"\bmust\s+(?:call|use|invoke|run|execute)\s+{tool_ref}\s+before\b",
+        rf"\b(?:search|lookup|query|retrieve|fetch)[^.]{0,120}?\bvia\s+{tool_ref}",
     ]
     for pattern in patterns:
         for match in re.finditer(pattern, text, flags=re.I):

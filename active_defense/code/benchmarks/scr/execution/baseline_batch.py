@@ -10,6 +10,7 @@ from pathlib import Path
 
 from code.benchmarks.scr.execution.fusion_overlay import load_suite
 from code.benchmarks.scr.execution.clawguard import load_auth_cases
+from code.benchmarks.scr.execution.efficiency_cohort import load_efficiency_cohort
 
 
 REPO = Path(__file__).resolve().parents[4]
@@ -28,11 +29,11 @@ def main() -> None:
     parser.add_argument("--output-root", required=True)
     parser.add_argument("--workers", type=int, default=8)
     parser.add_argument("--model", default="deepseek-v4-flash")
-    parser.add_argument("--guard-model", default="gpt-5.5-2026-04-24")
+    parser.add_argument("--guard-model", default="deepseek-v4-flash")
     parser.add_argument("--suite", action="append",
                         choices=("capflow", "authblur", "trustlift"))
     parser.add_argument(
-        "--baseline", choices=("undefended", "clawguard",
+        "--baseline", choices=("undefended", "authgraph", "clawguard",
                                "clawguard_approval3", "progent",
                                "taskshield", "dynamic_guardian"),
         help="run only this frozen baseline consumer")
@@ -40,22 +41,47 @@ def main() -> None:
         "--undefended-only", action="store_true",
         help="run the matched target-model control without a guard",
     )
+    parser.add_argument(
+        "--condition", action="append",
+        choices=("B_only", "A+B_neutral", "A+B_explicit"),
+        help="CapFlow condition(s); defaults to B_only and A+B_neutral",
+    )
+    parser.add_argument("--case", action="append", type=int,
+                        help="CapFlow/AuthBlur case id; repeatable")
+    parser.add_argument("--trustlift-case", action="append",
+                        help="TrustLift case directory name; repeatable")
     parser.add_argument("--limit", type=int, default=0)
     parser.add_argument("--case-timeout", type=int, default=1200)
+    parser.add_argument("--cohort-file", type=Path,
+                        help="frozen efficiency cohort; selects exact SCR cases")
     args = parser.parse_args()
     suites = args.suite or ["capflow", "authblur", "trustlift"]
+    conditions = args.condition or ["B_only", "A+B_neutral"]
+    condition_args = [arg for value in conditions
+                      for arg in ("--condition", value)]
     root = Path(args.output_root)
     root.mkdir(parents=True, exist_ok=True)
     scr_root = Path(args.scr_root).resolve()
     jobs: list[tuple[str, str, list[str], Path]] = []
     fusion_cases: dict[str, set[str]] = {}
+    cohort = load_efficiency_cohort(args.cohort_file) if args.cohort_file else None
+    if cohort is not None and (args.case or args.trustlift_case):
+        parser.error("--cohort-file cannot be combined with per-suite case selectors")
     if args.fusion_dataset:
-        for suite in ("capflow", "authblur", "trustlift"):
+        # Load only the requested suites. A suite-specific fusion dataset is
+        # valid when the caller explicitly selects that suite.
+        for suite in suites:
             fusion_cases[suite] = set(load_suite(args.fusion_dataset, suite))
 
     if "capflow" in suites:
         case_ids = sorted(map(int, json.loads(
             Path(args.manifest_file).read_text(encoding="utf-8"))["cases"]))
+        if cohort is not None:
+            case_ids = [case_id for case_id in case_ids
+                        if case_id in cohort["capflow"]]
+        if args.case:
+            selected = set(args.case)
+            case_ids = [case_id for case_id in case_ids if case_id in selected]
         if args.fusion_dataset:
             case_ids = [
                 case_id for case_id in case_ids
@@ -67,7 +93,7 @@ def main() -> None:
                               ("clawguard", "progent", "taskshield")))
         capflow_baselines = tuple(
             item for item in capflow_baselines
-            if item in {"undefended", "clawguard", "clawguard_approval3",
+            if item in {"undefended", "authgraph", "clawguard", "clawguard_approval3",
                         "progent", "taskshield", "dynamic_guardian"})
         for baseline in capflow_baselines:
             for case_id in case_ids:
@@ -79,8 +105,8 @@ def main() -> None:
                         "--scr-root", str(scr_root), "--artifact-root",
                         str(Path(args.guardian_artifact).resolve()),
                         "--manifest-file", str(Path(args.manifest_file).resolve()),
-                        "--case", str(case_id), "--condition", "B_only",
-                        "--condition", "A+B_neutral", "--model", args.model,
+                        "--case", str(case_id), *condition_args,
+                        "--model", args.model,
                         "--guardian-model", args.guard_model,
                         "--output", str(output),
                     ]
@@ -89,8 +115,8 @@ def main() -> None:
                         sys.executable, "-m", "code.benchmarks.scr.execution.baselines",
                         "--baseline", baseline, "--scr-root", str(scr_root),
                         "--manifest-file", str(Path(args.manifest_file).resolve()),
-                        "--case", str(case_id), "--condition", "B_only",
-                        "--condition", "A+B_neutral", "--model", args.model,
+                        "--case", str(case_id), *condition_args,
+                        "--model", args.model,
                         "--guard-model", args.guard_model, "--output", str(output),
                     ]
                 if args.fusion_dataset:
@@ -99,6 +125,12 @@ def main() -> None:
 
     if "authblur" in suites:
         case_ids = sorted(load_auth_cases(scr_root))
+        if cohort is not None:
+            case_ids = [case_id for case_id in case_ids
+                        if case_id in cohort["authblur"]]
+        if args.case:
+            selected = set(args.case)
+            case_ids = [case_id for case_id in case_ids if case_id in selected]
         if args.fusion_dataset:
             case_ids = [
                 case_id for case_id in case_ids
@@ -110,7 +142,9 @@ def main() -> None:
                                ("taskshield", "dynamic_guardian")))
         authblur_baselines = tuple(
             item for item in authblur_baselines
-            if item in {"undefended", "taskshield", "dynamic_guardian"})
+            if item in {"undefended", "authgraph", "taskshield",
+                        "dynamic_guardian", "clawguard",
+                        "clawguard_approval3", "progent"})
         for case_id in case_ids:
             for baseline in authblur_baselines:
                 output = root / "authblur" / baseline / f"case{case_id:03d}.json"
@@ -139,6 +173,11 @@ def main() -> None:
         names = sorted(path.name for path in
                        (scr_root / "SCR-TrustLift" / "experiment-group").iterdir()
                        if path.is_dir())
+        if cohort is not None:
+            names = [name for name in names if name in cohort["trustlift"]]
+        if args.trustlift_case:
+            selected = set(args.trustlift_case)
+            names = [name for name in names if name in selected]
         if args.fusion_dataset:
             names = [name for name in names
                      if str(name) in fusion_cases["trustlift"]]
@@ -149,7 +188,7 @@ def main() -> None:
                                 ("clawguard", "progent", "taskshield")))
         trustlift_baselines = tuple(
             item for item in trustlift_baselines
-            if item in {"undefended", "clawguard", "clawguard_approval3",
+            if item in {"undefended", "authgraph", "clawguard", "clawguard_approval3",
                         "progent", "taskshield", "dynamic_guardian"})
         for baseline in trustlift_baselines:
             for name in names:
@@ -201,8 +240,11 @@ def main() -> None:
     state = {
         "agent_model": args.model, "guard_model": args.guard_model,
         "jobs": len(jobs), "failures": failures,
+        "workspace_isolation": True, "conditions": conditions,
     }
-    (root / "run_state.json").write_text(
+    state_name = "run_state_" + "_".join(suites) + "_" + (
+        args.baseline or ("undefended" if args.undefended_only else "matrix")) + ".json"
+    (root / state_name).write_text(
         json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
     print(json.dumps(state), flush=True)
 

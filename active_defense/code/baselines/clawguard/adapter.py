@@ -115,15 +115,7 @@ class ClawGuardScanner:
         try:
             return self._rule_dict(fn(value, *args), kind, value)
         except Exception as exc:
-            return {
-                "kind": kind,
-                "value": value[:300],
-                "matched": False,
-                "action": "error_allow",
-                "allowed": True,
-                "reason": f"{type(exc).__name__}: {str(exc)[:300]}",
-                "rule_type": f"{kind}_adapter_error",
-            }
+            raise RuntimeError(f"ClawGuard {kind} check failed") from exc
 
     def _cached(self, namespace: str, payload: Any, compute) -> dict:
         digest = hashlib.sha256(

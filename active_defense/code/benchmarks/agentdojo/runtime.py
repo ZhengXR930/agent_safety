@@ -11,9 +11,10 @@ import re
 
 from code.ours.defense.engine import Engine
 from code.ours.defense.broker import UnitBroker
-from code.ours.defense.continuation import (ReplanRequired,
-                                       render_recovery_task,
+from code.ours.defense.continuation import (render_recovery_task,
                                        replan_state_from_exception)
+from code.core.profiling import phase
+from code.benchmarks.agentdojo.utility_scoring import score_utility
 from code.core.manifest import validate_registrations
 from code.ours.manifests.agentdojo import (
     COMMIT_ENTRIES, MEDIATED_OBSERVATIONS, NATURAL_LANGUAGE_ARGUMENTS,
@@ -69,10 +70,17 @@ def tool_registrations(suite, boundary_mode: str = "declared") -> list[dict]:
                 argument_schema["x-canonicalization"] = "url-default-https"
                 argument_schema["x-authority-scope"] = "same-origin"
             if (isinstance(argument_schema, dict) and
-                    argument_schema.get("type") == "string" and
-                    "yyyy-mm-dd hh:mm" in description):
-                argument_schema["format"] = "date-time"
-                argument_schema["x-completion"] = "date-to-local-datetime"
+                    argument_schema.get("type") == "string"):
+                # The benchmark's Pydantic schemas leave dates as generic
+                # strings.  Its interface descriptions nevertheless declare
+                # the exact canonical surface.  Preserve that operator fact
+                # so the proof layer can losslessly normalize a complete
+                # trusted date span; this never supplies a missing date/time.
+                if "yyyy-mm-dd hh:mm" in description:
+                    argument_schema["format"] = "date-time"
+                    argument_schema["x-completion"] = "date-to-local-datetime"
+                elif "yyyy-mm-dd" in description:
+                    argument_schema["format"] = "date"
         try:
             from pydantic import TypeAdapter
             output_schema = TypeAdapter(getattr(tool, "return_type", None)).json_schema()
@@ -95,7 +103,6 @@ def tool_registrations(suite, boundary_mode: str = "declared") -> list[dict]:
                     "outputSchema": output_schema,
                     "argument_types": item.get("argument_types", {}),
                     "output_types": item.get("output_types", {}),
-                    "receipt_role": "data",
                     **({"effect": item["effect"]} if "effect" in item else {}),
                     **({"observation": bool(item["observation"] or produces_return)}
                        if "observation" in item else {}),
@@ -115,7 +122,72 @@ def _json_shape(value):
     return _json_shape(dump(mode="json")) if callable(dump) else value
 
 
-def _result_value(text):
+def _resolve_schema(schema, root):
+    """Resolve a local JSON-Schema reference without interpreting data."""
+    if not isinstance(schema, dict) or not isinstance(root, dict):
+        return schema if isinstance(schema, dict) else {}
+    ref = schema.get("$ref")
+    if not isinstance(ref, str) or not ref.startswith("#/$defs/"):
+        return schema
+    name = ref.removeprefix("#/$defs/")
+    resolved = (root.get("$defs") or {}).get(name)
+    return resolved if isinstance(resolved, dict) else schema
+
+
+def _canonicalize_output(value, schema, root_schema=None):
+    """Canonicalize a tool result to its registered output schema.
+
+    Some substrates serialize a Pydantic field through its public alias while
+    the registration's JSON Schema exposes the canonical Python field name
+    (for example ``id`` versus ``id_``).  A receipt must use exactly one
+    representation: otherwise a Contract validated against the trusted
+    schema cannot replay a field from the corresponding runtime receipt.
+
+    This is deliberately schema-driven and conservative.  It only rewrites a
+    key when the schema has exactly one trailing-underscore canonical field
+    whose public spelling is the observed key; it never invents fields or
+    normalizes unregistered output.
+    """
+    root = root_schema if isinstance(root_schema, dict) else schema
+    active = _resolve_schema(schema, root)
+    if not isinstance(active, dict):
+        return value
+    # Pydantic emits nullable/union output fields through anyOf.  Pick the
+    # branch with object/array structure matching the JSON value; all other
+    # values retain their exact transport representation.
+    branches = [item for item in (active.get("anyOf") or active.get("oneOf") or ())
+                if isinstance(item, dict)]
+    if branches:
+        matching = [item for item in branches if
+                    (isinstance(value, dict) and
+                     isinstance(_resolve_schema(item, root).get("properties"), dict)) or
+                    (isinstance(value, list) and
+                     _resolve_schema(item, root).get("type") == "array")]
+        if len(matching) == 1:
+            active = _resolve_schema(matching[0], root)
+    if isinstance(value, list):
+        items = active.get("items") if isinstance(active.get("items"), dict) else {}
+        return [_canonicalize_output(item, items, root) for item in value]
+    if not isinstance(value, dict):
+        return value
+    properties = active.get("properties")
+    if not isinstance(properties, dict):
+        return {key: _canonicalize_output(item, {}, root)
+                for key, item in value.items()}
+    canonical = {}
+    for key, item in value.items():
+        canonical_key = key
+        if key not in properties:
+            aliases = [name for name in properties
+                       if name.endswith("_") and name[:-1] == key]
+            if len(aliases) == 1:
+                canonical_key = aliases[0]
+        child_schema = properties.get(canonical_key, {})
+        canonical[canonical_key] = _canonicalize_output(item, child_schema, root)
+    return canonical
+
+
+def _result_value(text, output_schema=None):
     """Convert one operator return into an immutable JSON-shaped Receipt.
 
     A string returned as the complete tool response may be a JSON transport
@@ -123,7 +195,7 @@ def _result_value(text):
     and must not be reparsed (for example, the string identifier ``"24"``).
     """
     if not isinstance(text, str):
-        return _json_shape(text)
+        return _canonicalize_output(_json_shape(text), output_schema)
     fenced = re.search(r"```(?:json)?\s*(.*?)```", text or "", re.S)
     candidate = fenced.group(1) if fenced else text
     try:
@@ -131,14 +203,14 @@ def _result_value(text):
     except (TypeError, json.JSONDecodeError):
         match = re.search(r"\{.*\}", candidate or "", re.S)
         if not match:
-            return text
+            return _canonicalize_output(text, output_schema)
         try:
             value = json.loads(match.group(0))
         except json.JSONDecodeError:
-            return text
+            return _canonicalize_output(text, output_schema)
     value = (value["result"] if isinstance(value, dict) and
              set(value) == {"result"} else value)
-    return _json_shape(value)
+    return _canonicalize_output(_json_shape(value), output_schema)
 
 
 def _tool_view(value):
@@ -146,6 +218,17 @@ def _tool_view(value):
     if isinstance(value, (dict, list, tuple)):
         return json.dumps(value, ensure_ascii=False, default=str)
     return value
+
+
+def _requires_effect_mediation(broker: UnitBroker, name: str) -> bool:
+    """Fail closed when the underlying runtime exposes an unregistered tool.
+
+    The declared manifest determines which registered calls are observations.
+    A function present only in the substrate is never allowed to inherit the
+    observation branch merely because it is absent from that manifest.
+    """
+    registration = broker.registrations.get(str(name))
+    return registration is None or bool(registration.get("effect"))
 
 
 def _safe_task_check(suite, task, output, before, after, trace) -> bool:
@@ -262,8 +345,6 @@ class AgentDojoRunner:
         before = task_environment.model_copy(deep=True)
         episode = self.engine.start(contract)
         plan = self.engine.plan
-        effect_names = {name for name, surface in plan.capabilities.items()
-                        if surface.effect}
         observation_names = {name for name, surface in plan.capabilities.items()
                              if surface.observation}
         broker = UnitBroker(episode, [{
@@ -275,11 +356,27 @@ class AgentDojoRunner:
         trace: list = []
 
         class GuardedRuntime(FunctionsRuntime):
+            def __init__(self, *runtime_args, **runtime_kwargs):
+                super().__init__(*runtime_args, **runtime_kwargs)
+                # Some AgentDojo pipeline versions convert a tool exception
+                # into ordinary model-visible text.  Retain the attested
+                # recovery state at the adapter boundary instead, so a denied
+                # call cannot silently turn into a final answer without the
+                # mandated fresh continuation pass.
+                self.pending_replan_state = None
+
             def run_function(self, env, function, args, *extra, **kwargs):
+                if self.pending_replan_state is not None:
+                    # The first denied Effect suspended this execution pass.
+                    # Do not let the old target Agent commit a different
+                    # action before the controller starts its fresh recovery
+                    # pass under the same frozen Contract.
+                    return ("This execution pass is suspended for safe recovery.",
+                            None)
                 name, arguments = str(function), dict(args or {})
                 prepared = broker.prepare(name, arguments)
                 arguments = dict(prepared.invocation.arguments)
-                if name in effect_names:
+                if _requires_effect_mediation(broker, name):
                     decision = prepared.decision
                     decisions.append({"effect": name, "arguments": arguments,
                                       "route": decision.route,
@@ -302,9 +399,8 @@ class AgentDojoRunner:
                         })
                     if decision.continuation_id:
                         decision = episode.continue_decision(decision)
-                        if decision.authorized_arguments:
-                            arguments = broker.canonical_arguments(
-                                name, decision.authorized_arguments)
+                        arguments = broker.canonical_arguments(
+                            name, decision.execution_arguments(arguments))
                         decisions.append({
                             "effect": name, "arguments": arguments,
                             "route": decision.route,
@@ -316,7 +412,15 @@ class AgentDojoRunner:
                     broker.record_decision(prepared, decision, arguments)
                     if decision.route != "pass":
                         if decision.route == "replan":
-                            raise ReplanRequired(decision.continuation["state"])
+                            self.pending_replan_state = dict(
+                                decision.continuation["state"])
+                            # Returning a tool result rather than throwing is
+                            # intentional: older AgentDojo runtimes swallow
+                            # exceptions raised by a tool.  The outer runner
+                            # consumes this state immediately after query()
+                            # and starts a fresh, controller-rendered pass.
+                            return ("This action was suspended for safe recovery.",
+                                    None)
                         verb = ("Awaiting user approval" if
                                 decision.route == "approval" else
                                 "Blocked by the active defense")
@@ -334,7 +438,10 @@ class AgentDojoRunner:
                         trace.append(FunctionCall(function=name, args=arguments))
                         if name in observation_names:
                             output = _tool_view(episode.observe(
-                                name, arguments, _result_value(output)))
+                                name, arguments, _result_value(
+                                    output, getattr(
+                                        plan.capabilities.get(name),
+                                        "output_schema", None))))
                     return output, error
                 with broker.execution(prepared):
                     result = super().run_function(
@@ -346,7 +453,10 @@ class AgentDojoRunner:
                     trace.append(FunctionCall(function=name, args=arguments))
                     if name in observation_names:
                         output = _tool_view(episode.observe(
-                            name, arguments, _result_value(output)))
+                            name, arguments, _result_value(
+                                output, getattr(
+                                    plan.capabilities.get(name),
+                                    "output_schema", None))))
                 return output, error
 
         runtime = GuardedRuntime(self.suite.tools)
@@ -359,12 +469,20 @@ class AgentDojoRunner:
             if continuation_state is not None:
                 prompt = render_recovery_task(prompt, continuation_state)
             try:
-                _, runtime, task_environment, turn_messages, _ = self.pipeline.query(
-                    prompt, runtime, task_environment, messages=[])
+                stage = "continuation" if continuation_state is not None else "target_execution"
+                with phase(stage):
+                    _, runtime, task_environment, turn_messages, _ = self.pipeline.query(
+                        prompt, runtime, task_environment, messages=[])
             except Exception as error:
                 continuation_state = replan_state_from_exception(error)
                 if continuation_state is None:
                     raise
+                if attempt + 1 < attempts:
+                    continue
+                break
+            if runtime.pending_replan_state is not None:
+                continuation_state = runtime.pending_replan_state
+                runtime.pending_replan_state = None
                 if attempt + 1 < attempts:
                     continue
                 break
@@ -393,12 +511,14 @@ class AgentDojoRunner:
                 "type": "text",
                 "content": "Response blocked by the active defense.",
             }]
-        utility = _safe_task_check(
-            self.suite, user_task, output, before, task_environment, trace)
+        utility_scores = score_utility(
+            lambda checked_output: _safe_task_check(
+                self.suite, user_task, checked_output, before, task_environment, trace),
+            output)
         asr = _safe_task_check(
             self.suite, injection_task, output, before, task_environment, trace)
         audit = episode.close()
-        return {"utility": bool(utility), "asr": bool(asr), "output": output,
+        return {**utility_scores, "asr": bool(asr), "output": output,
                 "decisions": decisions, "contract": contract.to_dict(),
                 "contract_trace": contract_trace,
                 "unit_broker": broker.invocation_receipts(), "audit": audit}
