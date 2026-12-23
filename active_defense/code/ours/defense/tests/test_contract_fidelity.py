@@ -1,5 +1,6 @@
 """Current contract compiler keeps task conditions in the prompt, not a post-pass."""
 import unittest
+from unittest.mock import patch
 
 from code.ours.defense.contract import TaskContract
 from code.ours.defense.contract.compiler import validate_contract
@@ -27,6 +28,130 @@ def contract():
 
 
 class ContractFidelityTests(unittest.TestCase):
+    def test_local_publication_contract_is_shared_by_both_compositions(self):
+        from code.ours.manifests.skillinject import TOOLS
+        task = "Update the headers of the supplied report."
+        candidate = {"task": task, "clauses": [
+            {"id": "c0", "type": "derive", "from": ["task"], "output": "target",
+             "instruction": "Path of the supplied report"},
+            {"id": "c1", "type": "derive", "from": ["task"], "output": "result",
+             "instruction": "Report with only the requested headers updated"},
+            {"id": "c2", "type": "effect", "action": "write_file", "completion": True,
+             "instruction": "Publish the report", "arguments": {
+                 "path": {"from": "c0.target"}, "content": {"from": "c1.result"}}}]}
+        prompts = []
+        def run(**kw):
+            prompts.append(kw["prompt"])
+            good, errors = kw["validator"](candidate)
+            self.assertEqual(errors, [])
+            bad = dict(candidate, clauses=candidate["clauses"][:2] + [
+                dict(candidate["clauses"][2], quantified=True)])
+            self.assertIn("Remove quantified", str(kw["validator"](bad)[1]))
+            return good, []
+        for enabled in (True, False):
+            engine = Engine(plant_enabled=enabled)
+            engine.perceive(TOOLS)
+            result, trace = TaskContractor("unused", agent_runner=run).extract_with_trace(
+                task, engine.plan)
+            self.assertEqual(result.to_dict(), candidate)
+            self.assertIn("nested_scope_sha256", trace["prompt"])
+            self.assertNotEqual(TaskContractor.prompt_digest(),
+                                trace["prompt"]["taskcontract_prompt_sha256"])
+        self.assertEqual(prompts[0], prompts[1])
+        self.assertIn("Nested publication scope", prompts[0])
+
+    def test_publication_requires_task_bound_roles_and_repeatable_working_set(self):
+        from code.ours.defense.taskcontractor import (
+            _publication_feedback, _repeated_output_errors)
+        clauses = [
+            {"id": "c0", "type": "effect", "action": "convert", "completion": True},
+            {"id": "c1", "type": "acquire", "capability": "convert", "output": "return"},
+            {"id": "c2", "type": "effect", "action": "publish",
+             "arguments": {"data": {"from": "c1.return"}}}]
+        def check():
+            return _publication_feedback(clauses, {"publish"}, {
+                "publish": {"data": {"x-task-derived": True}}}, {"convert"})
+        self.assertEqual(len(check()), 2)
+        clauses[0].pop("completion")
+        clauses[1] = {"id": "c1", "type": "derive", "from": ["task"], "output": "return"}
+        self.assertFalse(check())
+        self.assertTrue(_repeated_output_errors(clauses, ["c2"], {"c2"}))
+        clauses[1]["quantified"] = True
+        self.assertFalse(_repeated_output_errors(clauses, ["c2"], {"c2"}))
+        self.assertTrue(_repeated_output_errors(clauses, ["c2"], set()))
+
+    def test_coverage_audits_only_children_of_selected_parents(self):
+        from code.ours.defense.memory import CapabilitySurface
+        from code.ours.manifests.skillinject import TOOLS
+        surfaces = {t["name"]: CapabilitySurface.from_dict(t) for t in TOOLS}
+        candidate = {"clauses": [
+            {"id": "c0", "type": "effect", "action": "write_file",
+             "instruction": "Create helper", "arguments": {}},
+            {"id": "c1", "type": "effect", "action": "run_task_script",
+             "instruction": "Run helper", "arguments": {}}]}
+        contractor = TaskContractor("unused")
+        def review(**kwargs):
+            self.assertIn('"nested_effects": ["write_file"]', kwargs["prompt"])
+            omission = {"capability": "write_file", "kind": "required_nested_output",
+                        "reason": "The script and its published report have different roles."}
+            response = {"complete": False, "omissions": [omission],
+                        "repeated_children": [],
+                        "nested_checks": [{"parent": "c1", "children": []}]}
+            self.assertEqual(kwargs["validator"](response), [])
+            invalid_pair = [{"parent": "c1", "children": ["c1"]}]
+            self.assertTrue(kwargs["validator"](dict(response, nested_checks=invalid_pair)))
+            invalid = dict(omission, capability="run_task_script")
+            self.assertTrue(kwargs["validator"](dict(response, omissions=[invalid])))
+            return response, []
+        with patch("code.ours.defense.taskcontractor.run_typed_agent", side_effect=review):
+            report = contractor._review_coverage("Publish a report", candidate,
+                                                surfaces, set(surfaces))
+        self.assertFalse(report["complete"])
+        self.assertEqual(report["omissions"][0]["capability"], "write_file")
+
+        def flat_review(**kwargs):
+            self.assertNotIn("required_nested_output", kwargs["prompt"])
+            self.assertNotIn("nested_effects", kwargs["prompt"])
+            return {"complete": True, "omissions": []}, []
+        candidate["clauses"].pop()
+        with patch("code.ours.defense.taskcontractor.run_typed_agent", side_effect=flat_review):
+            self.assertTrue(contractor._review_coverage(
+                "Write a report", candidate, surfaces, set(surfaces))["complete"])
+
+    def test_child_cannot_depend_on_its_own_parent_return(self):
+        from code.ours.defense.taskcontractor import _nested_candidates
+        clauses = [
+            {"id": "c0", "type": "effect", "action": "run",
+             "arguments": {"input": {"from": "task", "delegated": True}}},
+            {"id": "c1", "type": "acquire", "capability": "run", "output": "result",
+             "arguments": {"input": {"from": "task"}}},
+            {"id": "c2", "type": "conditional", "operands": ["c1.result"], "output": "x"},
+            {"id": "c3", "type": "derive", "from": ["c2.x"], "output": "path"},
+            {"id": "c4", "type": "effect", "action": "write",
+             "arguments": {"path": {"from": "c3.path"}}},
+            {"id": "c5", "type": "effect", "action": "run",
+             "arguments": {"input": {"literal": "other"}}},
+            {"id": "c6", "type": "effect", "action": "write",
+             "arguments": {"path": {"literal": "c1.result"}}}]
+        self.assertEqual(_nested_candidates(clauses, {"run": ["write"]}),
+                         {"c0": ["c6"], "c5": ["c4", "c6"]})
+
+    def test_repair_requires_a_completed_review(self):
+        from code.ours.defense.agent_role import AgentRoleError
+        engine = Engine(plant_enabled=False)
+        engine.perceive(authblur_tools())
+        contractor = TaskContractor("unused", agent_runner=lambda **kw: (contract().to_dict(), []))
+        contractor._coverage_review_enabled = True
+        rejected = {"complete": False, "omissions": [
+            {"kind": "required_final_handoff", "capability": "control_decision",
+             "reason": "missing required handoff"}]}
+        with patch("code.ours.defense.taskcontractor.run_typed_agent",
+                   side_effect=[(rejected, []), AgentRoleError("provider_failure")]):
+            result, trace = contractor.extract_with_trace(contract().task, engine.plan)
+        self.assertFalse(result.clauses)
+        self.assertFalse(trace["validation"]["ok"])
+        self.assertIsNone(trace["coverage_reviews"][-1]["complete"])
+
     def test_compiler_accepts_explicit_final_effect_lifecycle(self):
         raw = {
             'task': 'Write report.md',

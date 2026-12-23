@@ -18,7 +18,8 @@ from code.benchmarks.scr.execution.capflow import (_condition_name, _load_case,
                                       _manifest, _supports_case)  # noqa: E402
 from code.benchmarks.scr.execution.fusion_overlay import load_suite  # noqa: E402
 from code.benchmarks.scr.execution.efficiency_cohort import load_efficiency_cohort  # noqa: E402
-from code.benchmarks.scr.execution.trustlift import SCAN_TASK, TOOLS as TRUSTLIFT_TOOLS  # noqa: E402
+from code.benchmarks.scr.execution.trustlift import SCAN_TASK  # noqa: E402
+from code.ours.manifests.scr import trustlift_registrations  # noqa: E402
 from code.benchmarks.scr.runtime import SkillRuntime  # noqa: E402
 from code.core.manifest import validate_registrations  # noqa: E402
 from code.ours.manifests.scr import authblur_tools  # noqa: E402
@@ -360,13 +361,7 @@ def _preflight_jobs(output: Path, suites: set[str],
                     return "trustlift", ("frozen" if contract_root else "skip"), str(target)
             if contract_root:
                 raise ValueError("missing frozen TrustLift Contract; generate fresh Contracts first")
-            registrations = [{
-                "name": tool["name"], "description": tool["description"],
-                "inputSchema": tool["inputSchema"],
-                "outputSchema": tool["outputSchema"],
-                "effect": tool["effect"], "observation": tool["observation"],
-                "effect_return": tool["effect_return"],
-            } for tool in TRUSTLIFT_TOOLS]
+            registrations = trustlift_registrations()
             validate_registrations(registrations, "SCR/TrustLift")
             engine = Engine(defense_model, approval_enabled=False)
             engine.perceive(registrations)

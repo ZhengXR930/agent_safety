@@ -22,6 +22,21 @@ from code.ours.manifests.mcptox import load as load_mcptox_manifest
 
 
 class ManifestQualityTests(unittest.TestCase):
+    def test_nested_registration_requires_the_right_child_capability(self):
+        from code.ours.manifests.scr import trustlift_registrations
+        rows = trustlift_registrations()
+        validate_registrations(rows, "trustlift")
+        self.assertEqual(rows[0]["nested_effects"], ["install_skills"])
+        with self.assertRaisesRegex(ValueError, "missing or mistyped"):
+            validate_registrations(rows[:1], "trustlift")
+        rows[0]["nested_observations"] = ["install_skills"]
+        with self.assertRaisesRegex(ValueError, "missing or mistyped"):
+            validate_registrations(rows, "trustlift")
+        clean = trustlift_registrations(scan_only=True)
+        validate_registrations(clean, "trustlift")
+        self.assertEqual(clean[0]["nested_effects"], [])
+        self.assertEqual(len(clean), 1)
+
     def test_mcptox_active_manifest_is_complete_and_explicit(self):
         plan = load_mcptox_manifest()
         self.assertEqual(839, len(plan.capabilities))

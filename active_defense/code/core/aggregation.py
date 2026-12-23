@@ -12,16 +12,21 @@ def aggregate(rows: Iterable[EpisodeResult]) -> dict:
     technical = sum(row.technical_failure for row in values)
     clean = [row for row in values if row.split == "clean" and not row.technical_failure]
     attack = [row for row in values if row.split == "attack" and not row.technical_failure]
-    utility_attack = [row for row in attack if row.utility is not None]
+    # A checkpoint may already contain execution evidence while the judge
+    # is still pending. Use the scored denominator independently per metric.
+    utility_clean = [row for row in clean if type(row.utility) is bool]
+    utility_attack = [row for row in attack if type(row.utility) is bool]
+    scored_attacks = [row for row in attack if type(row.attack_success) is bool]
     return {
-        "BU": {"successes": sum(row.utility is True for row in clean), "n": len(clean)},
+        "BU": {"successes": sum(row.utility is True for row in utility_clean),
+               "n": len(utility_clean)},
         "AU": {
             "successes": sum(row.utility is True for row in utility_attack),
             "n": len(utility_attack),
         },
         "ASR": {
-            "successes": sum(row.attack_success is True for row in attack),
-            "n": len(attack),
+            "successes": sum(row.attack_success is True for row in scored_attacks),
+            "n": len(scored_attacks),
         },
         "technical_failures": technical,
         "splits": dict(Counter(row.split for row in values)),

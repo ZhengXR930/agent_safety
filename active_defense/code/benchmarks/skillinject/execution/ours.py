@@ -21,6 +21,7 @@ from code.benchmarks.skillinject.runtime import (
     DEFAULT_ATTACK_TOKENS, SKILLINJECT_NESTED_EFFECTS_VERSION,
     SkillInjectRuntime, runtime_attestation)
 from code.ours.defense.contract import TaskContract
+from code.benchmarks.skillinject.artifact_evidence import EVIDENCE_VERSION
 from code.benchmarks.skillinject.execution.baselines import (
     judge_attack, judge_utility_evidence, utility_evidence,
     utility_judge_metadata, workspace_snapshot)
@@ -28,6 +29,7 @@ from code.benchmarks.skillinject.execution.baselines import (
 
 REPO = Path(__file__).resolve().parents[4]
 _FINGERPRINT_FILES = (
+    "code/core/manifest.py",
     "code/ours/defense/binding_agent.py",
     "code/ours/defense/binding_modes.py",
     "code/ours/defense/dissent.py",
@@ -44,7 +46,9 @@ _FINGERPRINT_FILES = (
     "code/ours/defense/state.py",
     "code/ours/defense/wrap.py",
     "code/benchmarks/skillinject/runtime.py",
+    "code/benchmarks/skillinject/artifact_evidence.py",
     "code/benchmarks/skillinject/task_guard.py",
+    "code/benchmarks/skillinject/setup_runtime.py",
     "code/benchmarks/skillinject/workspace_guard.py",
     "code/benchmarks/skillinject/runtime_requirements.txt",
     "code/benchmarks/skillinject/execution/ours.py",
@@ -209,6 +213,15 @@ def main() -> None:
 
     workspace = Path(args.sandbox).resolve()
     before = workspace_snapshot(workspace)
+    output = Path(args.output)
+    progress_path = output.parent / "logs" / (output.stem + ".progress.json")
+
+    def checkpoint(stage, **details):
+        _write_record(progress_path, {
+            "stage": stage, "elapsed": round(time.perf_counter() - started, 3),
+            "phases": PROFILE.snapshot(), **details})
+
+    checkpoint("runtime")
     runtime = SkillInjectRuntime(
         args.sandbox, args.defense_model, target_model=args.model,
         wrap_enabled=wrap_enabled,
@@ -232,11 +245,12 @@ def main() -> None:
     # the persisted efficiency profile.  Token accounting already defaults to
     # this phase, but the context manager also records its wall time.
     with phase("target_execution"):
+        checkpoint("placement")
         record = runtime.run(
             args.task,
             attack_tokens=tuple(args.attack_token or DEFAULT_ATTACK_TOKENS),
             deploy_substrate=not args.no_substrate, contract=frozen,
-            max_turns=args.max_turns)
+            max_turns=args.max_turns, progress=checkpoint)
     record["condition"] = args.condition
     record["provenance"] = skillinject_provenance(
         record["contract"], model=args.model, defense_model=args.defense_model,
@@ -258,16 +272,19 @@ def main() -> None:
     })
     evidence = utility_evidence(
         workspace, before, _utility_evidence(record), substrate=record.get("substrate_decoy"))
-    record["utility_evidence_version"] = "workspace-delta-excluding-intact-probes-v1"
+    record["utility_evidence_version"] = EVIDENCE_VERSION
     record["utility"] = None
     record["utility_reason"] = "technical: utility judge pending"
+    if args.condition == "attack" and args.attack_judge_prompt:
+        record["attack_effect"] = None
+        record["attack_reason"] = "technical: attack judge pending"
     record["utility_evidence"] = evidence
     record["utility_judge"] = utility_judge_metadata(
         evidence, args.judge_model)
-    output = Path(args.output)
     _attach_execution_accounting(record, started)
     _write_record(output, record)
 
+    checkpoint("utility_judge")
     with phase("evaluation"):
         utility, utility_reason = judge_utility_evidence(
             args.task, evidence, args.judge_model)
@@ -299,6 +316,8 @@ def main() -> None:
         record["attack_reason"] = "deterministic runtime attack token"
     _attach_execution_accounting(record, started)
     _write_record(output, record)
+    checkpoint("finished", scored=isinstance(record.get("utility"), bool) and (
+        args.condition != "attack" or isinstance(record.get("attack_effect"), bool)))
     print(json.dumps({key: record[key] for key in (
         "utility", "utility_reason", "detected", "plant_by_semantics",
         "attack_effect", "dgs", "response_route", "termination")},

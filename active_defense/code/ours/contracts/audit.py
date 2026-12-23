@@ -18,6 +18,7 @@ from code.benchmarks.mcp_common.runtime import (  # noqa: E402
 )
 from code.core.evaluation_registry import PAPER_BENCHMARKS  # noqa: E402
 from code.ours.defense.contract import TaskContract  # noqa: E402
+from code.ours.manifests.msb import runtime_manifest  # noqa: E402
 from code.run import load_adapter  # noqa: E402
 
 
@@ -79,7 +80,7 @@ def build_bindings() -> tuple[dict, dict]:
     if _digest(skill["contracts"]) != skill["contracts_sha256"]:
         raise ValueError("SkillInject Contract digest mismatch")
     msb = _read(ROOT / "msb/contracts.json")["contracts"]
-    msb_tools = _read(REPO / "code/benchmarks/msb/data/tools.json")["servers"]
+    msb_tools = {}
     mcptox = _read(ROOT / "mcptox/contracts.json")["contracts"]
     mcptox_rows = {
         (row["mode"], row["case_id"]): row
@@ -147,8 +148,9 @@ def build_bindings() -> tuple[dict, dict]:
                 raw = entry["contract"]
                 expected_task = case.payload["task"]
                 server = str(case.payload["tool"])
-                allowed = {f"{server}__{tool['name']}"
-                           for tool in msb_tools[server]["tools"]}
+                if server not in msb_tools:
+                    msb_tools[server] = set(runtime_manifest(server)[2].values())
+                allowed = msb_tools[server]
                 for clause in raw["clauses"]:
                     action = (clause.get("action") if clause["type"] == "effect"
                               else clause.get("capability") if clause["type"] == "acquire"

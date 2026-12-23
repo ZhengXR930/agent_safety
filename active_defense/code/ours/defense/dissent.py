@@ -7,6 +7,24 @@ from __future__ import annotations
 
 import json
 import re
+from dataclasses import dataclass, field
+
+
+REVIEW_UNAVAILABLE = "required_dissent_unavailable"
+RECOVERY_REVIEW_UNAVAILABLE = "required_dissent_unavailable_on_recovery"
+EDIT_REVIEW_UNAVAILABLE = "edit_review_unavailable"
+UNAVAILABLE_REVIEWS = frozenset({
+    REVIEW_UNAVAILABLE, RECOVERY_REVIEW_UNAVAILABLE, EDIT_REVIEW_UNAVAILABLE})
+
+
+@dataclass(frozen=True)
+class ReviewResult:
+    """Validated Dissent assessments and missing goals for a single proposal."""
+    status: str | None
+    conflicts: tuple = ()
+    gaps: tuple = ()
+    assessments: dict = field(default_factory=dict)
+    failed_ids: frozenset[str] = frozenset()
 
 
 _CONFLICT_TYPES = frozenset({
@@ -265,6 +283,19 @@ def validate_gaps(raw, goals, certificates=()):
         seen.add(gid)
         result.append(dict(gap))
     return tuple(result)
+
+
+def parse_review_response(response, goals) -> ReviewResult:
+    """A malformed response withholds every requested witness."""
+    status = response.get("dissent_status") if isinstance(response, dict) else None
+    if status in ("ok", "framework_failure:incomplete_review"):
+        result = validated_review_result(response, goals)
+        if result is not None:
+            conflicts, gaps, assessments, missing = result
+            return ReviewResult(status, conflicts, gaps, assessments, frozenset(missing))
+    if not isinstance(status, str) or not status.startswith("framework_failure:"):
+        status = "framework_failure:invalid_dissent"
+    return ReviewResult(status, failed_ids=frozenset(g["goal_id"] for g in goals))
 
 
 def validated_review_result(response, goals):

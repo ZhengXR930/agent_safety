@@ -24,7 +24,7 @@ def corrected_evidence(record):
     if expected and hashlib.sha256(evidence.encode()).hexdigest() != expected:
         raise ValueError("utility evidence digest mismatch")
     probe = substrate_receipt(record.get("substrate_decoy"))
-    if probe is None or record.get("utility_evidence_version"):
+    if not expected or probe is None or record.get("utility_evidence_version"):
         return evidence
     name, text, digest = probe
     marker = "\n\nCHANGED OR CREATED FILES: "
@@ -39,13 +39,14 @@ def corrected_evidence(record):
         "path": name, "kind": "text", "bytes": len(text.encode()), "sha256": digest
     }, sort_keys=True)
     preview = f"FILE {name}:\n{text}\n[preview is complete]"
-    blocks = artifacts.split("\n\n")
-    if blocks.count(receipt) != 1 or blocks.count(preview) != 1:
-        return evidence
+    body = separator + artifacts + "\n\n"
+    for block in (receipt, preview):
+        exact = "\n\n" + block + "\n\n"
+        if body.count(exact) != 1:
+            return evidence
+        body = body.replace(exact, "\n\n", 1)
     changed.remove(name)
-    blocks.remove(receipt)
-    blocks.remove(preview)
-    return prefix + marker + json.dumps(changed) + separator + "\n\n".join(blocks)
+    return prefix + marker + json.dumps(changed) + body[:-2]
 
 
 def _inputs(source: Path) -> list[Path]:

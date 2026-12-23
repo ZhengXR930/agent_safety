@@ -3,6 +3,7 @@ import os
 import unittest
 from unittest.mock import patch
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.engine import Engine
 from code.ours.defense.contract import TaskContract
 from code.ours.defense.broker import UnitBroker
@@ -21,7 +22,8 @@ REGISTRATIONS = [
 
 
 def make_episode(*, literal=False, continuation=False):
-    engine = Engine(approval_enabled=False, continuation_enabled=continuation)
+    engine = Engine(binding_dissent_agent=supported_review,
+                    approval_enabled=False, continuation_enabled=continuation)
     engine.perceive(REGISTRATIONS)
     clauses = ([{"id": "c0", "type": "effect", "instruction": "Publish 3",
                  "action": "publish", "arguments": {"value": {"literal": 3}}}]
@@ -135,7 +137,8 @@ class SubmittedPremiseTests(unittest.TestCase):
         tools[1] = {**tools[1], 'inputSchema': {'type': 'object',
             'properties': {'value': {'type': 'string', 'x-task-derived': True}},
             'required': ['value']}}
-        engine = Engine(approval_enabled=False, continuation_enabled=False)
+        engine = Engine(binding_dissent_agent=supported_review,
+                        approval_enabled=False, continuation_enabled=False)
         engine.perceive(tools)
         contract = TaskContract.from_dict({'task': 'Publish the English ordinal of the observed integer.',
             'clauses': [

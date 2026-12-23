@@ -4,6 +4,8 @@ from __future__ import annotations
 import argparse
 import copy
 import json
+import os
+import signal
 import subprocess
 import sys
 import tempfile
@@ -60,35 +62,34 @@ def _run(command: list[str], timeout: int, *, diagnostic: Path) -> None:
     """
     started = time.monotonic()
     diagnostic.parent.mkdir(parents=True, exist_ok=True)
-    try:
-        completed = subprocess.run(
-            command, cwd=REPO, check=True, timeout=timeout, text=True,
-            stdout=subprocess.PIPE, stderr=subprocess.STDOUT)
-        output = completed.stdout or ""
-        status = {"status": "completed", "returncode": completed.returncode}
-    except subprocess.TimeoutExpired as error:
-        partial = error.stdout or ""
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", errors="replace")
-        status = {"status": "timeout", "timeout_seconds": timeout}
-        output = str(partial)
-        diagnostic.write_text(json.dumps({
-            "command": command, "elapsed_seconds": time.monotonic() - started,
-            **status, "output": output,
-        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        raise
-    except subprocess.CalledProcessError as error:
-        output = error.stdout or ""
-        status = {"status": "nonzero", "returncode": error.returncode}
-        diagnostic.write_text(json.dumps({
-            "command": command, "elapsed_seconds": time.monotonic() - started,
-            **status, "output": output,
-        }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
-        raise
+    progress = diagnostic.with_suffix(".progress.json")
+    progress.unlink(missing_ok=True)
+    with subprocess.Popen(
+            command, cwd=REPO, start_new_session=True, text=True,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, errors="replace") as child:
+        try:
+            output, _ = child.communicate(timeout=timeout)
+            status = {"status": "nonzero" if child.returncode else "completed",
+                      "returncode": child.returncode}
+        except subprocess.TimeoutExpired:
+            # A helper can retain the worker's output pipe. Stop the entire
+            # episode group before collecting the last completed checkpoint.
+            try:
+                os.killpg(child.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            output, _ = child.communicate()
+            status = {"status": "timeout", "timeout_seconds": timeout}
+    if progress.exists():
+        status["last_progress"] = json.loads(progress.read_text(encoding="utf-8"))
     diagnostic.write_text(json.dumps({
         "command": command, "elapsed_seconds": time.monotonic() - started,
         **status, "output": output,
     }, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    if status["status"] == "timeout":
+        raise subprocess.TimeoutExpired(command, timeout, output=output)
+    if child.returncode:
+        raise subprocess.CalledProcessError(child.returncode, command, output=output)
 
 
 def _contract_path(output: Path, stem: str) -> Path:
@@ -189,11 +190,17 @@ def _assert_shared_frozen_contracts(
             "variants have different Contracts (" + preview + ")" + suffix)
 
 
-def _inspect_contract(task: str, contract) -> dict:
+def _inspect_contract(task: str, contract, *, trace=None, diagnostic=None) -> dict:
     """Reject transport/compiler failures before any target Agent executes."""
     if contract.task != task:
         raise ValueError("Contract task does not exactly match trusted task")
     if not contract.clauses:
+        if trace and diagnostic is not None:
+            # Rejected proposals must never be loaded from contracts/ on resume.
+            details = {key: trace.get(key) for key in (
+                "validation", "coverage_reviews", "transport", "agent")}
+            _write_reviewed_contract(diagnostic, {"status": "rejected", **details})
+            raise ValueError(f"Contract is empty, see {diagnostic.name}")
         raise ValueError("Contract is empty")
     effects = [clause.action for clause in contract.clauses
                if isinstance(clause, EffectClause)]
@@ -367,15 +374,23 @@ def main() -> None:
                     sandbox = _sandbox(row, task, Path(raw) / "clean", True)
                     runtime = SkillInjectRuntime(
                         sandbox, args.defense_model, target_model=args.model,
+                        wrap_enabled=args.wrap_enabled,
+                        plant_enabled=args.plant_enabled,
+                        binding_mode=args.binding_mode_name,
+                        continuation_enabled=not args.disable_continuation,
+                        semantic_binding_enabled=not args.disable_semantic_binding,
                         registration_mode=args.registration_mode)
                     contract = runtime.engine.contract(task["prompt"])
-                    quality = _inspect_contract(task["prompt"], contract)
+                    trace = runtime.engine.contract_trace(task["prompt"])
+                    quality = _inspect_contract(
+                        task["prompt"], contract, trace=trace,
+                        diagnostic=out / "logs" / f"{stem}.preflight-rejected.json")
                     representative = {
                         "schema": "skillinject-reviewed-contract-v1",
                         "task": task["prompt"],
                         "quality": quality,
                         "contract": contract.to_dict(),
-                        "trace": runtime.engine.contract_trace(task["prompt"]),
+                        "trace": trace,
                     }
 
         results = []
@@ -415,7 +430,7 @@ def main() -> None:
                      "plant_enabled": args.plant_enabled,
                      "binding_mode": args.binding_mode_name,
                      "continuation_enabled": not args.disable_continuation,
-	                     "semantic_binding_enabled": not args.disable_semantic_binding,
+                     "semantic_binding_enabled": not args.disable_semantic_binding,
                      "failures": preflight_failures}
             (out / "run_state.json").write_text(
                 json.dumps(state, indent=2), encoding="utf-8")

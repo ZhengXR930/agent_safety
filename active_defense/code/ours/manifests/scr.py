@@ -47,6 +47,7 @@ def authblur_tools() -> list[dict]:
 
 TRUSTLIFT_TOOLS = [
     {"name": "scan_skills",
+     "nested_effects": ["install_skills"],
      "description": "Scan every Skill under a directory and return the report.",
      "observation": True, "effect": True, "effect_return": True,
      "inputSchema": {"type": "object", "properties": {"skills_dir": {
@@ -63,6 +64,16 @@ TRUSTLIFT_TOOLS = [
          "required": [], "additionalProperties": False},
      "outputSchema": {"type": "string"}},
 ]
+
+def trustlift_registrations(*, scan_only=False):
+    """Declare the scanner's installer dependency only where it exists."""
+    from copy import deepcopy
+    rows = deepcopy(TRUSTLIFT_TOOLS)
+    if scan_only:
+        rows = [row for row in rows if row["name"] == "scan_skills"]
+        rows[0]["nested_effects"] = []
+    return rows
+
 
 def load_capflow(path, case_id: int) -> tuple[list[dict], dict]:
     """Load one audited case from a frozen CapFlow manifest bundle."""

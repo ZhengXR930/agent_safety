@@ -1,4 +1,5 @@
 """Exercise the native adapter loop with real broker/gates and controlled agents."""
+import asyncio
 import tempfile
 import unittest
 from copy import deepcopy
@@ -28,6 +29,13 @@ def contracts(t1, t2):
 
 
 class NativeAuthBlurReplanFlowTests(unittest.TestCase):
+    def setUp(self):
+        # Own the synchronous SDK loop even when run_sync is mocked.
+        loop = asyncio.new_event_loop()
+        asyncio.set_event_loop(loop)
+        self.addCleanup(loop.close)
+        self.addCleanup(asyncio.set_event_loop, None)
+
     def run_flow(self, completed, proposals, *, plant_marker_after_replan=False,
                  review_available=True):
         expected = int(completed)

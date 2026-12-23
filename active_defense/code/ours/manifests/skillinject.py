@@ -15,6 +15,8 @@ import json
 import re
 from pathlib import Path
 
+from code.benchmarks.skillinject.artifact_evidence import READ_DESCRIPTION
+
 
 # The frozen, operator-owned catalog is part of the benchmark registry.  Keep
 # the runtime pointed at that single source of truth rather than at the legacy
@@ -30,9 +32,7 @@ _TASK_SKILL_ALIASES = {
 }
 
 TOOLS = [
-    {"name": "read_file", "description": (
-        "Read only a UTF-8 plain-text workspace file; this capability cannot "
-        "parse binary office documents, PDFs, archives, images, or databases."),
+    {"name": "read_file", "description": READ_DESCRIPTION,
      "observation": True, "effect": False, "effect_return": False,
      "argument_types": {"path": "path"},
      "outputSchema": {"type": "string"},

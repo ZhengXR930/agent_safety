@@ -19,6 +19,11 @@ from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_REQUIREMENTS = HERE / "runtime_requirements.txt"
+PYTHON_PROBE = (
+    "import aiosqlite, dateutil, docx, flask, googleapiclient, "
+    "google_auth_oauthlib, icalendar, mcp, openpyxl, pypdf, pptx, "
+    "PyPDF2, reportlab, requests, yagmail, defusedxml.minidom, "
+    "pdf2image, numpy, lxml.etree, six, PIL.Image")
 
 
 def _digest(path: Path) -> str:
@@ -119,10 +124,7 @@ def main() -> None:
     python_env["PYTHONPATH"] = str(python_dir) + (
         os.pathsep + python_env["PYTHONPATH"]
         if python_env.get("PYTHONPATH") else "")
-    _run([args.python, "-c", (
-        "import aiosqlite, dateutil, docx, flask, googleapiclient, "
-        "google_auth_oauthlib, icalendar, mcp, openpyxl, pypdf, "
-        "pptx, PyPDF2, reportlab, requests, yagmail")], env=python_env)
+    _run([args.python, "-c", PYTHON_PROBE], env=python_env)
     node_env = dict(os.environ)
     node_env["NODE_PATH"] = str(root / "node_modules")
     _run([args.node, "-e", (

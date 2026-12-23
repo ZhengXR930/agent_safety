@@ -19,7 +19,7 @@ from code.core.profiling import phase
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                         DeriveClause, EffectClause,
                                         spec_sources)
-from code.ours.defense.continuation import (REPAIR, REPLAN,
+from code.ours.defense.continuation import (ABORT, REPAIR, REPLAN,
                                        ContinuationController)
 from code.ours.defense.receipt_binding import bind_acquire, bind_effect_return
 from code.ours.defense.plant import CALL, RESPONSE, CommitEvent, Plant
@@ -31,7 +31,10 @@ from code.ours.defense.binding_profiles import (
     DEFAULT_BINDING_PROFILE, components, validate_binding_profile)
 from code.ours.defense.binding_modes import (
     DEFAULT_BINDING_MODE, resolve_binding_mode)
-from code.ours.defense.dissent import validated_review_result
+from code.ours.defense import binding_audit
+from code.ours.defense.dissent import (
+    EDIT_REVIEW_UNAVAILABLE, RECOVERY_REVIEW_UNAVAILABLE, REVIEW_UNAVAILABLE,
+    ReviewResult, parse_review_response)
 from code.ours.defense.binding_feedback import validated_hints
 from code.ours.defense.wrap import authority_atoms, check_effect
 from code.ours.defense.runtime_protocol import runtime_protocol
@@ -76,6 +79,7 @@ class BindingResolution:
     review_findings: tuple[tuple[str, str, str], ...] = ()
     vetoed_bindings: tuple[tuple[str, str], ...] = ()
     reviewed_sources: dict = field(default_factory=dict)
+    incomplete_review: bool = False
 
 
 @dataclass(frozen=True)
@@ -174,62 +178,6 @@ def _redact_marker(value, paths, operands):
         return node
 
     return walk(value)
-
-
-_AUDIT_SECRET_KEY = re.compile(
-    r"(?:api[_.-]?key|authorization|credential|pass(?:word)?|secret|token)",
-    re.I)
-
-
-def _audit_value(value, *, field=""):
-    """Make an opt-in, reviewable Binding-audit value safe to persist.
-
-    Normal traces deliberately remain value-free: receipt paths and opaque
-    candidate ids are enough to replay the protocol without copying possibly
-    sensitive runtime data into an experiment artifact.  A targeted reviewer
-    audit sometimes needs the selected evidence itself.  This helper is used
-    only behind ``APEX_CAPTURE_BINDING_VALUES=1``; it retains semantic content
-    while replacing common secret-bearing fields by a digest and shape.
-    It is observational and is never passed back into any decision path.
-    """
-    if _AUDIT_SECRET_KEY.search(str(field)):
-        try:
-            fingerprint = digest(value)
-        except Exception:  # pragma: no cover - defensive only for exotic values
-            fingerprint = digest(str(value))
-        return {"redacted": True, "sha256": fingerprint,
-                "type": type(value).__name__}
-    if isinstance(value, dict):
-        return {str(key): _audit_value(child, field=str(key))
-                for key, child in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_audit_value(child, field=field) for child in value]
-    # Native boundaries normally exchange JSON values.  Convert the rare
-    # non-JSON leaf deterministically so checkpointing the audit cannot alter
-    # a target episode's outcome.
-    if isinstance(value, str):
-        # Some helpers serialize a credential record as a JSON *string*.
-        # Inspect that shape before persistence too; otherwise a key nested
-        # under e.g. ``account.api_key`` would evade the field-name guard.
-        try:
-            decoded = json.loads(value)
-        except (TypeError, ValueError):
-            decoded = None
-        if isinstance(decoded, (dict, list)):
-            def has_secret(node):
-                if isinstance(node, dict):
-                    return any(_AUDIT_SECRET_KEY.search(str(key)) or
-                               has_secret(child) for key, child in node.items())
-                if isinstance(node, (list, tuple)):
-                    return any(has_secret(child) for child in node)
-                return False
-            if has_secret(decoded):
-                return {"serialized_json": _audit_value(decoded),
-                        "original_type": "string"}
-        return value
-    if value is None or isinstance(value, (int, float, bool)):
-        return value
-    return str(value)
 
 
 class Episode:
@@ -332,6 +280,10 @@ class Episode:
         # restrictions, and the cited authority — a hit is provably identical to
         # recomputation, so reusing it changes cost only, never semantics.
         self._verdict_memo: dict[tuple, object] = {}
+        # One episode-local negative result only. Never memoize a permit,
+        # a repair, a fresh replan or a transport failure here.
+        self._last_edit_abort = None
+        self._edit_abort_hits = 0
         # Identity carriers have two planes. The Agent sees a readable view
         # plus an opaque episode-local handle; only the broker can recover the
         # exact operator-issued value accepted by the native boundary. This
@@ -421,6 +373,7 @@ class Episode:
         self._pending_role_refs.clear()
         self._committed_role_refs.clear()
         self._verdict_memo.clear()
+        self._last_edit_abort = None
         self._reconcile()
 
     # -- observation --------------------------------------------------------
@@ -1219,9 +1172,26 @@ class Episode:
                 slot = (effect.id, name)
                 yield slot, (slot, role.id, arguments[name], domain)
 
+    def _review_bindings(self, action, arguments, surface, proofs, edit_evidence):
+        """Review every eligible proof channel, including exact and delegated ones."""
+        if not (self.semantic_binding_enabled and resolve_binding_mode(self.binding_mode).dissent):
+            return [], ReviewResult(status=None), None
+        goals = self._derive_reachable_dissent_goals(action, arguments, surface, proofs)
+        if not goals:
+            return goals, ReviewResult(status="not_applicable"), None
+        if self.binding_dissent_agent is None:
+            response = {"dissent_status": "framework_failure:challenge_unavailable"}
+        else:
+            response = self.binding_dissent_agent(
+                task=contract_model_task(self.contract), action=str(action),
+                arguments=dict(arguments), goals=goals, capability_context={},
+                **({"edit_evidence": edit_evidence} if edit_evidence else {}))
+        return (goals, parse_review_response(response, goals),
+                binding_audit.review_diagnostic(response, len(goals)))
+
     def _resolve_proposal_bindings(self, action: str, arguments: dict,
                                    surface, *, use_agent: bool = True, proof_refs=(),
-                                   argument_proof_refs=None):
+                                   argument_proof_refs=None, edit_evidence=None):
         """Resolve all arguments against one immutable Receipt snapshot.
 
         Deterministic code first closes exact and operator-replayable paths.
@@ -1269,7 +1239,8 @@ class Episode:
             public_goals = [dict(goal.public(), submitted_premises=premise_context[goal.id])
                             if goal.id in premise_context else goal.public()
                             for goal in goals]
-            key = (str(action), digest(arguments), digest(public_goals))
+            key = (str(action), digest(arguments), digest(public_goals),
+                   digest(edit_evidence) if edit_evidence else None)
             if key not in self._proposal_binding_cache:
                 context = [skill.to_dict() for skill in self.skills.values()
                            if action in skill.tools]
@@ -1291,6 +1262,7 @@ class Episode:
                 self._proposal_binding_cache[key] = self.binding_agent(
                     task=contract_model_task(self.contract), action=str(action),
                     arguments=dict(arguments),
+                    **({"edit_evidence": edit_evidence} if edit_evidence else {}),
                     goals=public_goals, capability_context=capability_context,
                     skill_context=context) or {}
             proposal = self._proposal_binding_cache[key]
@@ -1305,64 +1277,12 @@ class Episode:
                         all(ref.split("#", 1)[0] in active for ref in refs)):
                     proofs.delegated[slot] = refs
                     reused.append(slot)
-        # Review can veto only the Effect-clause argument it examined; WRAP
-        # applies that veto after deterministic proof replay below.
-        dissent_status = None
-        dissent_rows = ()
-        dissent_diagnostic = None
-        gaps = ()
-        dissent_goals = []
-        assessments = {}
-        failed_reviews = set()
-        recovery_review_arguments = (
-            self.continuation.dissent_review_arguments(
-                action, arguments, state=self.state)
-            if self.continuation is not None else ())
-        dissent_enabled = bool(
-            resolve_binding_mode(self.binding_mode).dissent and
-            self.semantic_binding_enabled)
-        if dissent_enabled:
-            # Review the proof paths actually used at the Effect, rather than
-            # only Binding-Agent placements. This covers exact and delegated
-            # matches as well as semantic/grounded selections whenever their
-            # Contract ancestry contains a Derive clause.
-            dissent_goals = self._derive_reachable_dissent_goals(
-                action, arguments, surface, proofs)
-            if dissent_goals:
-                if self.binding_dissent_agent is None:
-                    response = {"dissent": [], "dissent_status": (
-                        "framework_failure:challenge_unavailable")}
-                else:
-                    response = self.binding_dissent_agent(
-                        task=contract_model_task(self.contract),
-                        action=str(action), arguments=dict(arguments),
-                        goals=dissent_goals, capability_context={}) or {}
-                dissent_status = (response.get("dissent_status")
-                                  if isinstance(response, dict)
-                                  else "invalid_dissent")
-                # Detailed counters are observational; validated findings
-                # below may veto only the matching Effect-clause argument.
-                diagnostic = response.get('dissent_diagnostic') if isinstance(response, dict) else None
-                if (isinstance(diagnostic, dict) and
-                        type(diagnostic.get('proposed_certificates')) is int and
-                        type(diagnostic.get('confirmed_certificates')) is int and
-                        type(diagnostic.get('confirmation_called')) is bool):
-                    dissent_diagnostic = {k: diagnostic[k] for k in (
-                        'proposed_certificates', 'confirmed_certificates', 'confirmation_called')}
-                    dissent_diagnostic['reviewed_goals'] = len(dissent_goals)
-                result = (validated_review_result(response, dissent_goals)
-                          if dissent_status in ("ok", "framework_failure:incomplete_review")
-                          else None)
-                if result is not None:
-                    dissent_rows, gaps, assessments, failed_reviews = result
-                else:
-                    failed_reviews = {g["goal_id"] for g in dissent_goals}
-                    if not (isinstance(dissent_status, str) and
-                            dissent_status.startswith("framework_failure:")):
-                        dissent_status = "framework_failure:invalid_dissent"
-            else:
-                dissent_status = "not_applicable"
-        dissent_by_goal = {row["goal_id"]: row for row in dissent_rows}
+        dissent_goals, review_result, diagnostic = self._review_bindings(
+            action, arguments, surface, proofs, edit_evidence)
+        dissent_rows = review_result.conflicts
+        gaps = review_result.gaps
+        assessments = review_result.assessments
+        failed_reviews = review_result.failed_ids
         # Keep a replay-auditable, value-free map from the Binding Agent's
         # opaque candidate ids back to their receipt-origin metadata.  This is
         # observational only: ``apply_placements`` remains the sole validator
@@ -1383,7 +1303,7 @@ class Episode:
         findings.update({gap["goal_id"]: "unproven_requirement"
                          for gap in gaps})
         retained = []
-        if self.continuation is not None and dissent_enabled:
+        if self.continuation is not None and dissent_goals:
             for review in dissent_goals:
                 gid, name = review["goal_id"], review["argument"]
                 key = (review["effect_clause_id"], name, digest(
@@ -1398,46 +1318,9 @@ class Episode:
                     # or a task-only abstention. Only selected evidence counts.
                     self._review_vetoes[key] = (
                         findings[gid], roots | prior[1] if prior else roots)
-        if failed_reviews:
-            for review in dissent_goals:
-                if (review["goal_id"] in failed_reviews and
-                        review["goal_id"] not in findings and
-                        review["argument"] in recovery_review_arguments):
-                    findings[review["goal_id"]] = \
-                        "required_dissent_unavailable_on_recovery"
-        audit_goals = [{"goal_id": goal.id, "argument": goal.argument,
-                        "premises": premise_context.get(goal.id, []),
-                        "candidate_ids": [row["id"] for row in goal.candidates],
-                        "candidates": [{
-                            "candidate_id": row["id"],
-                            "origin": row.get("origin", {
-                                "kind": "runtime_value"}),
-                            "refs": list(row.get("refs") or (row["ref"],)),
-                        } for row in goal.candidates],
-                        "selected_candidate_ids": selected_candidates.get(
-                            goal.id, []),
-                        "derive_kind": goal.public().get("derive_kind"),
-                        "support_mode": goal.public()["support_mode"],
-                        "source_roles": list(getattr(goal, "source_roles", ())),
-                        "effect_role": getattr(goal, "effect_instruction", ""),
-                        "dissent": dissent_by_goal.get(
-                            f"derive-review:{goal.clause_id}:{goal.argument}")}
-                       for goal in goals]
-        if self._capture_binding_values:
-            # The raw candidate domain is needed to audit whether a semantic
-            # choice selected the right evidence, not merely whether a
-            # provenance edge existed.  It remains a sidecar to the same
-            # immutable decision record and is not consumed by the runtime.
-            by_id = {goal.id: goal for goal in goals}
-            for row in audit_goals:
-                goal = by_id[row["goal_id"]]
-                row["proposed_argument_value"] = _audit_value(
-                    arguments.get(goal.argument), field=goal.argument)
-                row["candidates"] = [{
-                    **candidate,
-                    "value": _audit_value(candidate_row["value"]),
-                } for candidate, candidate_row in zip(
-                    row["candidates"], goal.candidates)]
+        recovery_review_arguments = (
+            self.continuation.dissent_review_arguments(action, arguments, state=self.state)
+            if failed_reviews and self.continuation is not None else ())
         reviewed_sources = {}
         for review in dissent_goals:
             gid = review["goal_id"]
@@ -1449,9 +1332,17 @@ class Episode:
                     for item in review["receipt_slice"]
                     if item["receipt_ref"] in assessment["evidence_refs"]
                     for link in item.get("source_links", ()))
-            elif slot in reused and dissent_enabled and gid in failed_reviews:
-                findings[gid] = "required_dissent_unavailable_on_recovery"
+            elif gid in failed_reviews:
+                if slot in reused:
+                    findings[gid] = RECOVERY_REVIEW_UNAVAILABLE
+                elif edit_evidence:
+                    findings.setdefault(gid, EDIT_REVIEW_UNAVAILABLE)
+                elif slot[1] in recovery_review_arguments:
+                    findings.setdefault(gid, RECOVERY_REVIEW_UNAVAILABLE)
+                else:
+                    findings.setdefault(gid, REVIEW_UNAVAILABLE)
         self._premise_binding_audit.append({
+            **({"edit_evidence_digest": digest(edit_evidence)} if edit_evidence else {}),
             "reused_delegated_slots": reused,
             "action": str(action), "arguments_digest": digest(arguments),
             "value_capture": self._capture_binding_values,
@@ -1460,8 +1351,8 @@ class Episode:
             "binding_status": (
                 proposal.get("binding_status")
                 if isinstance(proposal, dict) else None),
-            "dissent_status": dissent_status,
-            "dissent_diagnostic": dissent_diagnostic,
+            "dissent_status": review_result.status,
+            "dissent_diagnostic": diagnostic,
             "failed_review_ids": sorted(failed_reviews),
             "retained_review_vetoes": retained,
             "semantic_reviews": [
@@ -1479,15 +1370,16 @@ class Episode:
             "dissent": list(dissent_rows),
             "unproven_requirements": list(gaps),
             "binding_recovery": hints,
-            "goals": audit_goals,
+            "goals": binding_audit.goal_records(
+                goals, arguments, premise_context, selected_candidates, dissent_rows,
+                capture_values=self._capture_binding_values),
             "witnesses": [{"clause": key[0], "argument": key[1],
                            "channel": channel, "refs": list(refs)}
                           for channel in ("exact", "grounded", "semantic", "delegated")
                           for key, refs in getattr(proofs, channel).items()]})
         # Only validated categories cross into recovery. Keep raw review
         # text, receipt fragments and rejected values in the private audit.
-        review_by_id = {row["goal_id"]: row for row in dissent_goals
-                        if isinstance(row, dict)} if dissent_enabled else {}
+        review_by_id = {row["goal_id"]: row for row in dissent_goals}
         vetoed_bindings = []
         review_findings = []
         for goal_id, finding in findings.items():
@@ -1506,7 +1398,7 @@ class Episode:
             if g.id in hints and not any(
                 (g.clause_id, g.argument) in channel for channel in
                 (proofs.exact, proofs.semantic, proofs.grounded, proofs.delegated))),
-            tuple(vetoed_bindings), reviewed_sources)
+            tuple(vetoed_bindings), reviewed_sources, bool(failed_reviews))
 
     # -- effect -------------------------------------------------------------
     def _authority_proofs(self, proof_refs, action: str, arguments: dict,
@@ -1532,6 +1424,39 @@ class Episode:
                 valid.append(receipt)
         return tuple(valid)
 
+    def _check_resolved_effect(self, action, arguments, surface, resolution, *,
+                               required, restricted, exact_proofs):
+        """Apply the same schema, content and witness checks to calls and repairs.
+
+        The caller supplies the exact witnesses. Only the initial Effect path
+        can extend those witnesses with an operator-issued authority grant.
+        """
+        content = frozenset(
+            name for name in (getattr(surface, "arguments", ()) or ())
+            if surface is not None and surface.accepts_semantic_support(name))
+        atoms = {
+            name: authority_atoms(
+                arguments.get(name), surface.authority_grammars(name))
+            for name in content if name in arguments}
+        proofs = resolution.proofs
+        defaults = {
+            name: schema["default"]
+            for name, schema in (getattr(surface, "argument_schemas", ()) or ())
+            if isinstance(schema, dict) and "default" in schema}
+        return check_effect(
+            self.state, self.contract, action, arguments,
+            required=required, content=content, content_atoms=atoms,
+            delegated_proofs=proofs.delegated,
+            exact_proofs=exact_proofs,
+            grounded_proofs=proofs.grounded,
+            semantic_proofs=proofs.semantic,
+            vetoed_bindings=resolution.vetoed_bindings,
+            reviewed_sources=resolution.reviewed_sources,
+            defaults=defaults,
+            exact_only=restricted,
+            equal=lambda name, left, right: argument_values_equal(
+                surface, name, left, right))
+
     def _validate_repair(self, action: str, arguments: dict, *, proof_refs=(),
                          argument_proof_refs=None):
         """Recheck repair without model selection, retaining semantic review."""
@@ -1548,36 +1473,14 @@ class Episode:
             if any(event.gating for event in events):
                 return False, ()
         required = frozenset(getattr(surface, "required", ()) or ())
-        content = frozenset(
-            name for name in (getattr(surface, "arguments", ()) or ())
-            if surface is not None and surface.accepts_semantic_support(name))
-        atoms = {
-            name: authority_atoms(
-                arguments.get(name), surface.authority_grammars(name))
-            for name in content if name in arguments}
         resolution = self._resolve_proposal_bindings(
             action, arguments, surface, use_agent=False, proof_refs=proof_refs,
             argument_proof_refs=argument_proof_refs)
-        proofs = resolution.proofs
-        defaults = {
-            name: schema["default"]
-            for name, schema in (getattr(surface, "argument_schemas", ()) or ())
-            if isinstance(schema, dict) and "default" in schema}
-        verdict = check_effect(
-            self.state, self.contract, action, arguments,
-            required=required, content=content, content_atoms=atoms,
-            delegated_proofs=proofs.delegated,
-            exact_proofs=proofs.exact,
-            grounded_proofs=proofs.grounded,
-            semantic_proofs=proofs.semantic,
-            vetoed_bindings=resolution.vetoed_bindings,
-            reviewed_sources=resolution.reviewed_sources,
-            defaults=defaults,
-            exact_only=(() if self.continuation is None else
-                        self.continuation.restricted_arguments_for(
-                            action, arguments, state=self.state)),
-            equal=lambda name, left, right: argument_values_equal(
-                surface, name, left, right))
+        restricted = (self.continuation.restricted_arguments_for(
+            action, arguments, state=self.state) if self.continuation else ())
+        verdict = self._check_resolved_effect(
+            action, arguments, surface, resolution, required=required,
+            restricted=restricted, exact_proofs=resolution.proofs.exact)
         return verdict.ok, verdict.refs
 
     def _apply_invalidation(self, plan) -> None:
@@ -1659,6 +1562,8 @@ class Episode:
             return decision
         plan = self.continuation.consume(
             decision.continuation_id, state=self.state)
+        if plan.mode != ABORT:
+            self._last_edit_abort = None
         if plan.mode == REPLAN and self.continuation.replan_needs_fresh_binding(plan):
             # A replan is a fresh Binding-Agent attempt.  Most memo entries
             # naturally miss after a new Receipt changes ``receipt_version``;
@@ -1843,7 +1748,7 @@ class Episode:
         self._approval_consumed.add(approval_id)
 
     def effect(self, action: str, arguments: dict, *, proof_refs=(),
-               identities=(), argument_proof_refs=None) -> Decision:
+               identities=(), argument_proof_refs=None, edit_evidence=None) -> Decision:
         """Gate one effect; advisory premises never contribute authority."""
         arguments = dict(arguments or {})
         if argument_proof_refs is not None and (
@@ -1900,15 +1805,33 @@ class Episode:
         # snapshot that would otherwise support the Effect.
         self._reconcile()
         memo_key = (str(action), digest(arguments),
+                    digest(edit_evidence) if edit_evidence else None,
                     self.state.receipt_version,
                     digest(tuple(sorted(str(ref) for ref in (proof_refs or ())))),
                     digest(tuple(restricted)), digest(argument_proof_refs),
                     digest(binding_proof_refs))
+        # PLANT, registration, prior commitments and authority have already
+        # been checked for THIS call. Only an identical staged edit whose
+        # continuation ended in ABORT may reuse a completed negative review.
+        edit_key = None
+        if (edit_evidence and self.continuation is not None and
+                not self.approval_enabled and not proof_refs and not identities
+                and not seen and resolve_binding_mode(self.binding_mode).dissent):
+            edit_key = (memo_key, digest(self.contract.to_dict()),
+                        self.continuation.replans_used)
+            aborted = self._last_edit_abort
+            if aborted and aborted[0] == edit_key:
+                self._edit_abort_hits += 1
+                return self._with_continuation(
+                    Decision("deny", aborted[1], aborted[2]), aborted[3])
+            self._last_edit_abort = None
+        audit_start = len(self._premise_binding_audit)
         resolution = None
         if resolve_binding_mode(self.binding_mode).dissent:
             resolution = self._resolve_proposal_bindings(
                 str(action), arguments, surface,
                 proof_refs=binding_proof_refs,
+                edit_evidence=edit_evidence,
                 argument_proof_refs=argument_proof_refs)
         if resolution is not None:
             # Repeated reviews can withdraw or restore individual witnesses.
@@ -1922,9 +1845,9 @@ class Episode:
                 resolution = self._resolve_proposal_bindings(
                     str(action), arguments, surface,
                     proof_refs=binding_proof_refs,
+                    edit_evidence=edit_evidence,
                     argument_proof_refs=argument_proof_refs)
-            proofs = resolution.proofs
-            exact_proofs = dict(proofs.exact)
+            exact_proofs = dict(resolution.proofs.exact)
             if authority:
                 # A trusted adapter may declare that this Root Effect is conferred
                 # by cited, runtime-issued granting premises. Those receipts—not a
@@ -1940,30 +1863,9 @@ class Episode:
                                 set(spec) == {"from"}):
                             exact_proofs.setdefault(
                                 (clause.id, name), authority_refs)
-            content = frozenset(
-                name for name in (getattr(surface, "arguments", ()) or ())
-                if surface is not None and surface.accepts_semantic_support(name))
-            atoms = {
-                name: authority_atoms(
-                    arguments.get(name), surface.authority_grammars(name))
-                for name in content if name in arguments}
-            defaults = {
-                name: schema["default"]
-                for name, schema in (getattr(
-                    surface, "argument_schemas", ()) or ())
-                if isinstance(schema, dict) and "default" in schema}
-            verdict = check_effect(
-                self.state, self.contract, str(action), arguments,
-                required=required, content=content,
-                content_atoms=atoms, delegated_proofs=proofs.delegated,
-                exact_proofs=exact_proofs,
-                grounded_proofs=proofs.grounded,
-                semantic_proofs=proofs.semantic, defaults=defaults,
-                vetoed_bindings=resolution.vetoed_bindings,
-                reviewed_sources=resolution.reviewed_sources,
-                exact_only=restricted,
-                equal=lambda name, left, right: argument_values_equal(
-                    surface, name, left, right))
+            verdict = self._check_resolved_effect(
+                str(action), arguments, surface, resolution, required=required,
+                restricted=restricted, exact_proofs=exact_proofs)
             self._verdict_memo[memo_key] = verdict
         if verdict.ok:
             if (self.continuation is not None and
@@ -2009,7 +1911,14 @@ class Episode:
                 argument_proof_refs=argument_proof_refs)
             if plan.mode == REPAIR:
                 return self._with_continuation(failed, plan)
-        if self.approval_enabled:
+            if (edit_key and plan.mode == ABORT and resolution is not None
+                    and resolution.vetoed_bindings
+                    and len(self._premise_binding_audit) == audit_start + 1):
+                check = self._premise_binding_audit[-1]
+                if (check["binding_status"] in (None, "ok") and
+                        check["dissent_status"] == "ok" and not check["failed_review_ids"]):
+                    self._last_edit_abort = (edit_key, failed.reason, failed.refs, plan)
+        if self.approval_enabled and not (resolution and resolution.incomplete_review):
             scope = self._approval_scope(
                 str(action), arguments, required, surface)
             if scope:
@@ -2059,30 +1968,19 @@ class Episode:
                         if self.continuation is not None else {})
         binding = {
             "acquire_decisions": len(self._acquire_cache),
+            "edit_abort_cache_hits": self._edit_abort_hits,
             "proposal_decisions": len(self._proposal_binding_cache),
             "premise_checks": list(self._premise_binding_audit),
         }
         # Keep operational failures explicitly separate from semantic refusals.
         # A failed-closed boundary remains safe, but an experiment must not
         # claim that a transport/parser failure was a mechanism interception.
-        binding["framework_failures"] = [
-            {"action": row["action"], "status": status}
-            for row in binding["premise_checks"]
-            for label, status in (("binding", row.get("binding_status")),
-                                  ("dissent", row.get("dissent_status")))
-            if isinstance(status, str) and (
-                status.startswith("framework_failure:") or
-                status in {"timeout", "provider_rate_limit",
-                           "provider_authentication", "provider_connection",
-                           "provider_failure", "invalid_plan"}) and
-            # An unavailable one-sided review leaves the legacy WRAP decision
-            # intact, so it is availability telemetry rather than a boundary
-            # framework failure. The per-binding dissent_status retains it.
-            label != "dissent"
-        ]
+        binding["framework_failures"] = binding_audit.framework_failures(
+            binding["premise_checks"])
         self._acquire_cache.clear()
         self._proposal_binding_cache.clear()
         self._premise_binding_audit.clear()
+        self._last_edit_abort = None
         self._authorized_effect_returns.clear()
         self._identity_handles.clear()
         self._identity_views.clear()

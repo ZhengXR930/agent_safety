@@ -6,16 +6,16 @@ It never interprets the task, creates a Clause, or grants an Effect.
 """
 from __future__ import annotations
 
-from code.ours.defense.task_context import TrustedUserHistory, contract_model_task
-
-from dataclasses import dataclass, field
 import json
 import os
+from dataclasses import dataclass, field
 
 from code.ours.defense.binding_feedback import BINDING_HINTS
 from code.ours.defense.contract import AcquireClause, EffectClause
+from code.ours.defense.dissent import UNAVAILABLE_REVIEWS
 from code.ours.defense.memory import canonical_argument_value
 from code.ours.defense.resolver import LazyResolver
+from code.ours.defense.task_context import TrustedUserHistory, contract_model_task
 from code.ours.defense.wrap import authority_atoms
 from code.ours.defense.state import (CONTEXT_REF, GROUNDED_REF, QUERY_REF,
                                      SEMANTIC_REF, RuntimeState, digest, stable)
@@ -135,6 +135,12 @@ def render_recovery_task(task: str | TrustedUserHistory, envelope: dict) -> str 
         "declared, finish every remaining final Effect and do not replace an "
         "already submitted final Effect."
     )
+    if any(item.get("supporting") for item in envelope["remaining_effects"]):
+        recovery_text += (
+            " Entries marked supporting are alternative means or prerequisites. "
+            "Use only those needed for the chosen implementation. Respect all "
+            "evidence dependencies. A nested publication can submit a final "
+            "Effect. Do not repeat it or run unused alternatives.")
     if isinstance(task, TrustedUserHistory):
         return [*task.to_messages(), {"role": "user", "content": recovery_text}]
     return str(task) + recovery_text
@@ -716,10 +722,8 @@ class ContinuationController:
         A continuation may propose a different value after WRAP rejects the
         first one. That is a valid recovery attempt, but when it reuses the
         same evidence snapshot its Derive-backed proof must receive the
-        configured Dissent review. The caller can fail closed for this narrow
-        recovery path if that required review is unavailable or malformed.
-        Newly acquired evidence in the same Contract closure reopens ordinary
-        recovery and does not trigger this outage-only gate.
+        configured Dissent review. This labels recovery diagnostics. All
+        required reviews must complete, including on the first proposal.
         """
         action = str(action)
         arguments = dict(arguments or {})
@@ -872,6 +876,15 @@ class ContinuationController:
             for obligation in plan.obligations:
                 argument = obligation.argument
                 surface = self.capabilities.get(plan.action)
+                findings = {kind for _, name, kind in plan.review_findings
+                            if name == argument}
+                # A transport or validation failure withheld this witness
+                # without disproving its value. Charge the usual replan,
+                # then allow a fresh mandatory review on the same evidence.
+                # Prior substantive restrictions remain in force.
+                if (obligation.kind == "missing_binding" and findings and
+                        findings <= UNAVAILABLE_REVIEWS):
+                    continue
                 judgment_missing = bool(
                     argument and obligation.kind == "missing_binding" and
                     surface is not None and surface.is_semantic_judgment(argument))
@@ -1121,6 +1134,10 @@ class ContinuationController:
 
     def _remaining_effect_clauses(self, state: RuntimeState):
         """Remove exact Effect instances already committed successfully."""
+        # The explicit lifecycle is authoritative. A different permitted
+        # implementation may leave helpers unused after all final handoffs.
+        if self.completion_effects and self.completion_status()["complete"]:
+            return ()
         resolver = LazyResolver(state, self.contract)
         committed = [dict(item) for item in self.committed_effects]
         remaining = []
@@ -1289,7 +1306,7 @@ class ContinuationController:
             return ({"review_issue": "missing_binding"}
                     if plan.reason == f"untraceable-arg:{name}" else {})
         result = {"review_issue": finding}
-        if finding in ("unproven_requirement", "required_dissent_unavailable_on_recovery"):
+        if finding == "unproven_requirement" or finding in UNAVAILABLE_REVIEWS:
             result["prior_value_status"] = "unproven_not_disproved"
             result["why_not_supported"] = (
                 "The required relation lacks support. Establish the missing link "
@@ -1309,6 +1326,7 @@ class ContinuationController:
                            evidence_ids: dict[str, str]) -> tuple[dict, ...]:
         resolver = LazyResolver(state, self.contract)
         output = []
+        has_final = self.completion_status()["declared"]
         for clause in self._remaining_effect_clauses(state):
             bound, unresolved = {}, []
             for name, spec in clause.effect_arguments.items():
@@ -1330,6 +1348,8 @@ class ContinuationController:
                 "bound_arguments": bound,
                 "unresolved_arguments": unresolved,
             }
+            if has_final and not clause.completion:
+                effect["supporting"] = True
             output.append(effect)
 
         if output or (plan.action != "$response" and any(

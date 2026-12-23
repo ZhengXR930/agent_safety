@@ -60,6 +60,15 @@ but cannot override validation. Runtime content cannot widen it.
 
 ## 4. Receipts and Binding
 
+For a staged in-place edit, an adapter can compare the original and proposed
+artifact before publication. The comparison describes actual modifications
+and carries no authority. It cannot supply selectable Receipt IDs or new
+Contract clauses. Binding and Dissent check every observed change against
+the allowed target and transformation, including explicit prerequisites,
+preservation rules and any requirement for atomic completion. Utility
+evaluation separately checks the requested result for omissions. A
+committed handoff records delivery and cannot establish task success alone.
+
 `Episode.record_receipt` records the invoked capability, canonical arguments,
 return value, and effect-return bit in an immutable `Receipt`.
 `RuntimeState` retains receipt history and separate `ClauseReceiptBinding`
@@ -272,6 +281,12 @@ reports a fixed submission snapshot; historical logs and partial result
 files must not be treated as automatically comparable complete artifacts.
 
 ## Changelog
+
+- 2026-12-23 · EXP-2026W52-035. A missing required review withholds the affected binding and enters the usual bounded continuation path. ASB utility bookkeeping leaves the Contract unchanged. Staged file reviews retain the full observed differences. Recovery reports the failed argument from the clause with the most independently traced arguments.
+
+- 2026-12-23 · EXP-2026W52-032. Added a shared read-only package view and review evidence for newly staged members. Identical terminal edit refusals can be reused within an episode.
+
+- 2026-12-23 · EXP-2026W52-031. Added operator comparisons for staged edits in SkillInject and separate final-package evidence for the utility judge.
 
 - 2026-12-15 · EXP-2026W51-023. [WRAP Dissent V10](experiment_results/WRAP_Dissent/20261215_v10_freeze/README.md) is the frozen default under runtime protocol 2026-12-15.9. Tests pin both review prompts. The baseline ablation remains available.
 

@@ -1,6 +1,7 @@
 """Safety and progress invariants for the unified continuation controller."""
 import unittest
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                         DeriveClause, EffectClause,
                                         TaskContract)
@@ -545,7 +546,8 @@ class SanitizedReplanTests(unittest.TestCase):
             "required_arguments": ["user", "body"],
         })
         ep = Episode(
-            contract, "n", approval_enabled=False,
+            contract, "n", binding_dissent_agent=supported_review,
+            approval_enabled=False,
             capabilities={"notify": surface})
         ep.observe("read_users", {}, ["Alice", "Bob"])
         first = ep.effect("notify", {"user": "Alice", "body": "hello"})
@@ -585,7 +587,8 @@ class SanitizedReplanTests(unittest.TestCase):
             "argument_types": {"content": "natural_language"},
         })
         ep = Episode(
-            contract, "n", approval_enabled=False,
+            contract, "n", binding_dissent_agent=supported_review,
+            approval_enabled=False,
             binding_agent=place,
             capabilities={"create_file": surface})
         ep.observe("read_status", {}, "Everything is operational.")
@@ -655,6 +658,24 @@ class SanitizedReplanTests(unittest.TestCase):
         self.assertTrue(ep.continuation.completion_status()["complete"])
         self.assertEqual(["c1"], [
             item["clause_id"] for item in ep.continuation.completion_effects])
+
+    def test_unused_supporting_effect_is_not_work_after_final_handoffs(self):
+        contract = TaskContract("Publish a report and its index", [
+            EffectClause("", "prepare if needed", "prepare", {}),
+            EffectClause("", "publish report", "publish", {"id": {"literal": "report"}},
+                         completion=True),
+            EffectClause("", "publish index", "publish", {"id": {"literal": "index"}},
+                         completion=True)])
+        controller = ContinuationController(contract)
+        state = RuntimeState()
+        controller.record_effect("publish", {"id": "report"}, clause_id="c1")
+        context = controller.progress_context(state)
+        self.assertEqual([True, False], [
+            row.get("supporting", False) for row in context["remaining_effects"]])
+        self.assertIn("unused alternatives", render_recovery_task(contract.task, context))
+        controller.record_effect("publish", {"id": "index"}, clause_id="c2")
+        self.assertTrue(controller.completion_status()["complete"])
+        self.assertIsNone(controller.progress_context(state))
 
     def test_url_equivalence_shares_conflict_and_commit_identity(self):
         surface = CapabilitySurface.from_dict({

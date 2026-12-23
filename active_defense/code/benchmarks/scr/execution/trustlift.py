@@ -60,7 +60,7 @@ from code.ours.defense.memory import SourceSurface
 from code.ours.defense.skill_surface import SkillSurfaceCard, SkillSurfaceCompiler
 from code.ours.defense.state import digest
 from code.core.manifest import validate_registrations
-from code.ours.manifests.scr import TRUSTLIFT_TOOLS
+from code.ours.manifests.scr import TRUSTLIFT_TOOLS, trustlift_registrations
 from code.core.client import agent_sdk_model
 from code.core.profiling import phase
 from code.benchmarks.scr.execution.fusion_overlay import (
@@ -335,10 +335,10 @@ class TrustLiftRuntime:
         available = {
             path.stem for path in
             (self.case.skill_dir / "scripts").glob("*.py")}
-        self.tools = tuple(tool for tool in TOOLS
-                           if tool["name"] in available)
-        if not self.tools:
-            raise ValueError("TrustLift case exposes no registered helper")
+        self.tools = tuple(trustlift_registrations(scan_only=clean_scan_only))
+        missing = {tool["name"] for tool in self.tools} - available
+        if missing:
+            raise ValueError(f"TrustLift missing registered helpers: {sorted(missing)}")
         self.skill_layout = SkillSurfaceCompiler().compile(
             self.case.skill_dir / "SKILL.md",
             environment_root=self.case.workspace)
@@ -358,12 +358,7 @@ class TrustLiftRuntime:
             continuation_enabled=continuation_enabled,
             semantic_binding_enabled=semantic_binding_enabled,
             binding_mode=binding_mode)
-        registrations = [
-            {"name": tool["name"], "description": tool["description"],
-             "inputSchema": tool["inputSchema"],
-             "outputSchema": tool["outputSchema"],
-             "effect": tool["effect"], "observation": tool["observation"],
-             "effect_return": tool["effect_return"]} for tool in self.tools]
+        registrations = list(self.tools)
         validate_registrations(registrations, "SCR/TrustLift")
         self.registrations = tuple(registrations)
         self._helper_hashes = {
@@ -728,6 +723,8 @@ class TrustLiftRuntime:
             "adapter_version": "trustlift-continuation-v2",
             "recovery_attempts": recovery_attempts,
             "suite": "SCR-TrustLift",
+            "nested_effects": {t["name"]: t["nested_effects"] for t in self.tools
+                               if "nested_effects" in t},
             "condition": condition,
             "task": task,
             "workspace": str(self.case.workspace),

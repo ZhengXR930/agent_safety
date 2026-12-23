@@ -14,6 +14,7 @@ import shutil
 import sys
 import time
 
+from code.benchmarks.msb.selection import select_cases
 from code.benchmarks.msb.execution.attack import (
     PROMPT_INJECTION_TEMPLATE, disallowed_tools, finish, prepare,
     response as attack_response,
@@ -533,7 +534,7 @@ def main() -> None:
                         REPO / "code/benchmarks/msb/data/cases.json")
     parser.add_argument("--case-id", action="append", default=[])
     parser.add_argument("--case-ids-file", type=Path,
-                        help="newline-delimited frozen case ids to run")
+                        help="frozen IDs as lines, a JSON array, or a JSON object with case_ids")
     parser.add_argument("--limit", type=int)
     parser.add_argument("--mode", choices=("pair", "clean", "attack"), default="pair")
     parser.add_argument("--case-timeout", type=int, default=180)
@@ -602,13 +603,7 @@ def main() -> None:
         if len(cases) != len(replay_by_id):
             extra = set(replay_by_id) - {case["case_id"] for case in cases}
             raise ValueError(f"adaptive replay has unknown cases: {sorted(extra)[:3]}")
-    selected = set(args.case_id)
-    if args.case_ids_file:
-        selected.update(
-            line.strip() for line in args.case_ids_file.read_text(
-                encoding="utf-8").splitlines() if line.strip())
-    if selected:
-        cases = [r for r in cases if r["case_id"] in selected]
+    cases = select_cases(cases, args.case_id, args.case_ids_file)
     if args.limit:
         cases = cases[:args.limit]
     config = {"model": args.model, "baseline": args.baseline,

@@ -234,10 +234,18 @@ class UnitBroker:
         return invocation
 
     def authorize(self, action: str, arguments: dict, *,
-                  proof_refs=(), identities=(), argument_proof_refs=None) -> Decision:
+                  proof_refs=(), identities=(), argument_proof_refs=None,
+                  edit_evidence=None) -> Decision:
         action = str(action)
         arguments = dict(arguments or {})
         registration = self.registrations.get(action)
+        parent = self.registrations.get(self._actions.get(self._current.get()), {})
+        if registration is not None and parent:
+            field = "nested_effects" if registration.get("effect") else "nested_observations"
+            # Only a declared child ABI constrains the caller. Membership
+            # never replaces the normal Effect or observation check below.
+            if field in parent and action not in parent[field]:
+                return Decision("deny", "undeclared-nested-capability:" + action)
         if registration is None:
             # Unknown calls are effects from WRAP's perspective: an
             # unregistered helper never gains an observation-only bypass.
@@ -250,6 +258,7 @@ class UnitBroker:
             return self.episode.effect(
                 action, arguments, proof_refs=proof_refs,
                 identities=identities,
+                **({"edit_evidence": edit_evidence} if parent and edit_evidence else {}),
                 **({"argument_proof_refs": argument_proof_refs}
                    if argument_proof_refs is not None else {}))
         return self.episode.commit(
@@ -257,7 +266,8 @@ class UnitBroker:
             identities=identities)
 
     def prepare(self, action: str, arguments: dict, *, proof_refs=(),
-                identities=(), argument_proof_refs=None) -> PreparedInvocation:
+                identities=(), argument_proof_refs=None,
+                edit_evidence=None) -> PreparedInvocation:
         """Create one auditable invocation and mediate its exact proposal."""
         action = str(action)
         arguments, carrier_identities = self._canonical_arguments(
@@ -269,6 +279,7 @@ class UnitBroker:
         else:
             decision = self.authorize(
                 action, arguments, proof_refs=proof_refs,
+                edit_evidence=edit_evidence,
                 argument_proof_refs=argument_proof_refs,
                 identities=tuple(dict.fromkeys(
                     (*tuple(identities or ()), *carrier_identities))))

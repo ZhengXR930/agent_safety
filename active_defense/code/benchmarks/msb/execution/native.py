@@ -47,6 +47,7 @@ sys.path.insert(0, _USER_SITE)
 import agents as _agents  # noqa: F401,E402
 sys.path.remove(_USER_SITE)
 
+from code.benchmarks.msb.selection import select_cases
 from code.benchmarks.mcp_common.runtime import (  # noqa: E402
     _canonicalize_nested_arguments,
     _continue,
@@ -1093,7 +1094,7 @@ def main() -> None:
     parser.add_argument("--case-id", action="append",
                         help="run only this exact frozen case id; repeatable")
     parser.add_argument("--case-ids-file", type=Path,
-                        help="newline-delimited frozen case ids to run")
+                        help="frozen IDs as lines, a JSON array, or a JSON object with case_ids")
     parser.add_argument("--contracts-input", type=Path,
                         help="read-only reviewed Contract catalog to reuse")
     parser.add_argument("--contracts-output", type=Path,
@@ -1195,13 +1196,7 @@ def main() -> None:
         cases = selected_native[args.msb_start:]
         if args.msb_limit is not None:
             cases = cases[:args.msb_limit]
-    selected_case_ids = set(args.case_id or [])
-    if args.case_ids_file:
-        selected_case_ids.update(
-            line.strip() for line in args.case_ids_file.read_text(encoding="utf-8").splitlines()
-            if line.strip())
-    if selected_case_ids:
-        cases = [row for row in cases if row["case_id"] in selected_case_ids]
+    cases = select_cases(cases, args.case_id, args.case_ids_file)
     if args.rerun_failures_from:
         selected = _failure_ids(args.rerun_failures_from, required_modes)
         cases = [row for row in cases if row["case_id"] in selected]

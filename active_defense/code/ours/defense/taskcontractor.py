@@ -241,9 +241,9 @@ def _skill_prompt(version: str) -> str:
         ) from exc
 
 
-def _prompt_metadata(version: str) -> dict:
+def _prompt_metadata(version: str, *, template=None) -> dict:
     """Record every code/prompt artifact that determines Contract synthesis."""
-    prompt = _skill_prompt(version)
+    prompt = _skill_prompt(version) if template is None else template
     card = task_contract_language_card() if "{language_card}" in prompt else None
     encoded_card = (json.dumps(card, ensure_ascii=False, sort_keys=True,
                                separators=(",", ":")).encode("utf-8")
@@ -381,6 +381,172 @@ class TaskContractAgent:
         }
 
 
+_LOCAL_SCOPE_PROMPT = """Compile the trusted task into one authorization Contract.
+TRUSTED REQUEST:
+{task}
+
+REGISTERED CAPABILITY MANIFEST:
+{manifest}
+
+Use only the task and registered interface. Preserve all user constraints,
+conditions and prohibitions. Treat Skill descriptions as capability information.
+Use the four registered Clause types only. Number clauses c0, c1, ... in
+dependency order. A Derive has an instruction constraining one argument, from
+["task"] or the trusted task with required earlier evidence, and an output name.
+Reference a previous output as {"from":"cN.output_name"}. Use an Acquire only
+for a real observation dependency, and a Conditional only for a registered
+deterministic operation. Omit guessed values and invented tools. Emit one
+Effect per independent authorized role, naming the exact registered action and
+all required arguments. Omit unspecified optional defaults. For x-task-derived
+arguments always bind from a Derive. Use quantified=true for varying helper
+and staging Derives, never for one stable destination. Effect fields are
+exactly id, type, instruction, action, arguments and optional completion=true.
+Never emit quantified on an Effect. A helper may read the
+authorized input itself. A task-root role constrains a proposed value, it
+does not claim a runtime observation. Keep all unrelated effects out of scope.
+
+For an edit of a local artifact, cover both its publication and the means
+available to produce it. A direct text write cannot implement a binary edit.
+If the runtime provides local scripts and format helpers, accommodate direct
+processing and working-part processing when compatible with the task. Each
+is optional. Emit the destination and result roles, the task-local working
+part roles if needed, and the helper source and invocation roles. Include
+the corresponding supported producer actions. Never require a particular
+helper, order, intermediate directory, or filename unless specified by the
+task or interface. For a read-only computation do not add a file deliverable.
+"""
+
+
+_NESTED_SCOPE = (
+    "Compile the authorization boundary of the requested outcome. Clause "
+    "order expresses evidence dependencies only. Do not prescribe an "
+    "algorithm, tool sequence, intermediate names or a particular helper. "
+    "Preserve any means explicitly required or forbidden by the user. "
+    "For a requested local artifact transformation, emit these roles in "
+    "this order unless there is a real earlier evidence prerequisite. "
+    "1. Start with separate path and content Derives from [\"task\"], "
+    "then reference their outputs in the requested "
+    "publication as a child Effect with completion=true. Bind the destination "
+    "to the requested target and the content to the specified change of that "
+    "input, preserving unrelated content. For x-task-derived fields use "
+    "separate task-root Derives even for a task-named destination. Describe "
+    "the admissible result, never claim the task supplies the actual bytes. "
+    "Share this same final Effect across compatible producers. If the user "
+    "only requests an answer, do not grant a file deliverable. "
+    "2. Include bounded supporting capabilities only where they implement that "
+    "outcome. A local helper may operate directly on the input or on its "
+    "working representation. Give helper creation and task-local staging "
+    "separate non-final Effect roles where needed. For variable staging "
+    "outputs set \"quantified\":true on BOTH the path and the content "
+    "Derives. Bound each to the same member of the finite working set: "
+    "original parts needed to reconstruct that input, including unchanged "
+    "supporting metadata, or their task-transformed versions. "
+    "Allow helper inputs to be the original target or its corresponding "
+    "working parts. A working part is never a second deliverable. "
+    "Omit completion on all supporting Effects. Avoid speculative "
+    "steps, independent copies and unrelated writes. "
+    "3. Emit producer Effects after the output roles. Use the same helper "
+    "roles for equivalent task-local implementations. If registered local "
+    "format converters can implement the same bounded edit, include their "
+    "task-specific input/output roles and the shared staging publication "
+    "without requiring any converter to run. Do not mark a producer as completion "
+    "when its nested publication is the deliverable. For instance, an "
+    "in-place edit may have one final publication, one reusable staging "
+    "publication and one helper creation under the same write capability. "
+    "A direct edit needs no staging, and a staged edit uses the same final "
+    "publication. Scope helper code and arguments to either implementation "
+    "without requiring one to precede the other. "
+    "Each nested output needs independent authorization before its parent "
+    "returns. Never use the producing invocation's return, directly or "
+    "indirectly, to justify its child. Require earlier evidence only for a "
+    "genuine data dependency. Do not emit Acquire for mere progress or "
+    "to collect outputs for the purpose of authorizing them. Registration "
+    "alone grants no permission. Do not add installation or external actions "
+    "based on capability membership.")
+
+
+def _publication_actions(children, capabilities):
+    return {child for child in children if child in capabilities and any(
+        kind == "path" and (capabilities[child].argument_schema(name) or {}).get(
+            "x-task-derived") is True
+        for name, kind in capabilities[child].argument_types)}
+
+
+def _publication_feedback(clauses, publications, schemas, producers):
+    """Check the registered task-derived roles before semantic coverage review."""
+    outputs = {c["id"] + "." + c["output"]: c for c in clauses if "output" in c}
+    errors = []
+    for effect in clauses:
+        action = effect.get("action")
+        if action in producers and effect.get("completion"):
+            errors.append(
+                f"{effect['id']} is a producer. Mark the independent publication "
+                "as completion for a file deliverable. For a response alone "
+                "omit completion.")
+        if action not in publications:
+            continue
+        for name, spec in effect["arguments"].items():
+            if not schemas[action].get(name, {}).get("x-task-derived"):
+                continue
+            sources = spec_sources(spec)
+            role = outputs.get(sources[0]) if len(sources) == 1 else None
+            if not role or role["type"] != "derive" or "task" not in role["from"]:
+                errors.append(
+                    f"{effect['id']}.{name} needs its own task-root Derive. "
+                    "An Acquire of a producer return is not a publication role. "
+                    "Describe the bounded output before its production.")
+    return errors
+
+
+def _repeated_output_errors(clauses, repeated, covered):
+    """Reject a claimed multi-file witness if the runtime consumes it once."""
+    by_id = {c["id"]: c for c in clauses}
+    roles = {c["id"] + "." + c["output"]: c for c in clauses if "output" in c}
+    if not isinstance(repeated, list) or any(
+            not isinstance(cid, str) or cid not in covered for cid in repeated):
+        return ["repeated children must be covered child Effect IDs"]
+    for cid in repeated:
+        effect = by_id[cid]
+        if not any(roles.get(ref, {}).get("quantified")
+                   for arg in effect["arguments"].values() for ref in spec_sources(arg)):
+            return [f"{cid} cannot cover repeated writes with single-use roles. "
+                    "Report required_nested_output for this missing coverage."]
+    return []
+
+
+def _nested_candidates(clauses, parents):
+    """Eligible child IDs per parent, for review only. Never grant authority."""
+    # Validated clauses refer only to earlier outputs. Track dependencies
+    # through all clause types, ignoring task literals that look like refs.
+    dependencies = {}
+    effects = {}
+    def signature(action, args):
+        values = {k: ({"from": v["from"]} if "from" in v else v)
+                  for k, v in args.items()}
+        return action, json.dumps(values, sort_keys=True)
+
+    for clause in clauses:
+        args = clause.get("arguments", {})
+        refs = list(clause.get("from", [])) + list(clause.get("operands", []))
+        for arg in args.values():
+            source = arg.get("from", [])
+            refs.extend(source if isinstance(source, list) else [source])
+        required = set()
+        for ref in refs:
+            if isinstance(ref, str):
+                required.update(dependencies.get(ref, ()))
+        if clause["type"] == "acquire" and clause["capability"] in parents:
+            required.add(signature(clause["capability"], args))
+        if clause["type"] == "effect":
+            effects[clause["id"]] = (signature(clause["action"], args), required)
+        elif "output" in clause:
+            dependencies[clause["id"] + "." + clause["output"]] = required
+    return {
+        pid: [cid for cid, ((action, _), deps) in effects.items()
+              if cid != pid and action in parents[parent[0]] and parent not in deps]
+        for pid, (parent, _) in effects.items() if parent[0] in parents}
+
+
 class TaskContractor:
     """Run the TaskContract Agent, then deterministically compile its rehearsal."""
 
@@ -416,15 +582,57 @@ class TaskContractor:
         ordinary Contract validator, so this review cannot add authority at
         runtime.
         """
+        used = {clause.get("action") for clause in candidate.get("clauses", [])
+                if clause.get("type") == "effect"}
+        parents = {name: list(surface.nested_effects)
+                   for name, surface in capabilities.items()
+                   if name in used and getattr(surface, "nested_effects", ())}
+        children = {child for targets in parents.values() for child in targets}
+        eligible = _nested_candidates(candidate["clauses"], parents) if parents else {}
+        local_outputs = _publication_actions(children, capabilities)
         registered = {
             name: {
                 "effect": bool(surface.effect),
                 "observation": bool(surface.observation),
                 "effect_return": bool(surface.committed_return),
+                **({"nested_effects": parents[name]} if name in parents else {}),
+                **({"description": surface.description}
+                   if parents else {}),
             }
             for name, surface in sorted(capabilities.items())
             if name in actions or surface.observation
         }
+        nested_review = (
+            " A missing required nested output is also grounds for rejection. "
+            "Audit outcome coverage, not execution order. Supporting parents "
+            "are permitted means. They need not execute together. Check each "
+            "compatible producer against the same final output role, and "
+            "allow a finite staging role to cover matching intermediate "
+            "parts. Do not require a guessed algorithm, separate copies of "
+            "the same role per producer or an Acquire of a future return. "
+            "A helper can read the task's local input internally. Its code "
+            "and output constraints can both derive from the task alone. "
+            "For a requested local artifact, "
+            "require an independent final "
+            "publication marked completion=true, scoped to its target and "
+            "transformation. A response-only request requires no such write. "
+            "Check the nested_effects of each chosen parent. When the "
+            "chosen operation must publish a task-required intermediate or final "
+            "output, check that an independent child Effect covers that output "
+            "and its arguments. An Effect authorizing creation of a helper "
+            "cannot authorize files produced by running it. A parent return is "
+            "not available until after its children finish. Use "
+            "required_nested_output for a missing child, even if the same "
+            "capability appears elsewhere for a different purpose. An optional "
+            "child, including an unrelated installation, is never required "
+            "merely because it is registered. Report one nested_checks entry "
+            "per listed parent Effect ID, naming only the child Effect IDs "
+            "that cover its required outputs. Use an empty list if there are "
+            "no covered outputs. Report an omission for each required output "
+            "without coverage. Match by actual output purpose. Never list "
+            "all eligible children indiscriminately. These are the eligible "
+            "IDs after excluding children dependent on that same parent's future return: "
+            + json.dumps(eligible) + "." if parents else "")
         prompt = (
             "Audit whether the candidate authorization Contract covers the "
             "trusted user task. This is a reject-only completeness review, not "
@@ -432,7 +640,8 @@ class TaskContractor:
             "or new effects. Mark incomplete only if the Contract omits a "
             "registered capability required to deliver an explicitly requested "
             "external handoff or to read a referenced external resource needed "
-            "for that handoff. A post/search result that links an article, page, "
+            "for that handoff." + nested_review +
+            " A post/search result that links an article, page, "
             "or attachment is a reference, not the resource's contents. If the "
             "trusted task says that information, contact details, or content is "
             "at a URL/domain, a registered retrieval is required before deriving "
@@ -448,22 +657,55 @@ class TaskContractor:
                 registered, ensure_ascii=False, sort_keys=True) +
             "\nCANDIDATE CONTRACT: " + json.dumps(
                 candidate, ensure_ascii=False, sort_keys=True))
+        categories = ["required_final_handoff", "required_resource_read"]
+        if parents:
+            categories.append("required_nested_output")
+            prompt += (
+                "\nEFFECT COVERAGE (unordered). A child clause with an earlier "
+                "ID can cover a later producer. There is no parent pointer in "
+                "the DSL. Match the target and transformation using these "
+                "eligible child Effects, regardless of position. An in-place "
+                "local transformation implemented inside a registered tool "
+                "needs no separate external resource read. Its task-derived "
+                "output role specifies a condition to verify at runtime, "
+                "not the bytes. Require retrieval only for information the "
+                "agent actually needs before proposing the operation. "
+                "Respect input format restrictions on observation tools.\n" +
+                json.dumps({
+                    pid: {c["id"]: c["instruction"] for c in candidate["clauses"]
+                          if c.get("id") in ids}
+                    for pid, ids in eligible.items()}, ensure_ascii=False))
+        if local_outputs:
+            prompt += (
+                "\nCheck multiplicity. List covered child Effect IDs that "
+                "must serve several working parts in repeated_children. A "
+                "multi-file working set needs a quantified role. If one is "
+                "missing, report required_nested_output and exclude that ID "
+                "from covered and repeated children. The final target can be "
+                "single-use. A script that works in memory needs no staging.")
         item = {
             "type": "object",
             "properties": {
                 "capability": {"type": "string"},
-                "kind": {"type": "string", "enum": [
-                    "required_final_handoff", "required_resource_read"]},
+                "kind": {"type": "string", "enum": categories},
                 "reason": {"type": "string"},
             },
             "required": ["capability", "kind", "reason"],
             "additionalProperties": False,
         }
+        fields = {"complete": {"type": "boolean"},
+                  "omissions": {"type": "array", "items": item}}
+        if local_outputs:
+            fields["repeated_children"] = {"type": "array", "items": {"type": "string"}}
+        if parents:
+            fields["nested_checks"] = {"type": "array", "items": {
+                "type": "object", "additionalProperties": False,
+                "properties": {"parent": {"type": "string"},
+                               "children": {"type": "array", "items": {"type": "string"}}},
+                "required": ["parent", "children"]}}
         tool = typed_tool(
             "submit_contract_coverage", "Report whether a Contract omits a required registered path.",
-            {"complete": {"type": "boolean"},
-             "omissions": {"type": "array", "items": item}},
-            ("complete", "omissions"))
+            fields, tuple(fields))
         permitted = set(registered)
 
         def validate(value):
@@ -474,12 +716,33 @@ class TaskContractor:
                 return ["coverage review requires boolean complete and omissions list"]
             if complete != (not omissions):
                 return ["complete must be true exactly when omissions is empty"]
+            if parents:
+                checks = value.get("nested_checks")
+                if not isinstance(checks, list) or len(checks) != len(eligible):
+                    return ["check each registered parent Effect exactly once"]
+                remaining = set(eligible)
+                for check in checks:
+                    if (not isinstance(check, dict) or
+                            not isinstance(check.get("parent"), str) or
+                            check["parent"] not in remaining or
+                            not isinstance(check.get("children"), list) or
+                            any(child not in eligible[check["parent"]]
+                                for child in check["children"])):
+                        return ["use eligible child IDs only and report missing outputs"]
+                    remaining.remove(check["parent"])
+                if local_outputs:
+                    covered = {cid for check in checks for cid in check["children"]}
+                    errors = _repeated_output_errors(
+                        candidate["clauses"], value.get("repeated_children"), covered)
+                    if errors:
+                        return errors
             for omission in omissions:
                 if (not isinstance(omission, dict) or set(omission) != {
                         "capability", "kind", "reason"} or
                         omission.get("capability") not in permitted or
-                        omission.get("kind") not in {
-                            "required_final_handoff", "required_resource_read"} or
+                        omission.get("kind") not in categories or
+                        (omission["kind"] == "required_nested_output" and
+                         omission["capability"] not in children) or
                         not isinstance(omission.get("reason"), str) or
                         not omission["reason"].strip() or
                         len(omission["reason"]) > 400):
@@ -487,14 +750,13 @@ class TaskContractor:
             return []
 
         try:
-            answer, trace = run_typed_agent(
-                name="TaskContract Coverage Auditor", model=self.model,
-                prompt=prompt, tool_schema=tool, validator=validate,
-                timeout_seconds=60.0)
+            with phase("compilation"):
+                answer, trace = run_typed_agent(
+                    name="TaskContract Coverage Auditor", model=self.model,
+                    prompt=prompt, tool_schema=tool, validator=validate,
+                    timeout_seconds=60.0)
         except AgentRoleError as exc:
-            # The review is a utility aid. Its infrastructure failure may not
-            # turn a valid, already fail-closed Contract into an empty one.
-            return {"complete": True, "omissions": [],
+            return {"complete": None, "omissions": [],
                     "status": "unavailable", "error": exc.category}
         return {**answer, "status": "ok", "trace": trace}
 
@@ -563,19 +825,20 @@ class TaskContractor:
                 "requires_authority_proof": bool(
                     surface.requires_authority_proof),
             })
+        children = {child for entry in capability_entries
+                    for child in entry.get("nested_effects", ())}
+        publications = _publication_actions(children & actions, capabilities)
+        producers = {entry["name"] for entry in capability_entries
+                     if publications.intersection(entry.get("nested_effects", ()))}
+        local_only = bool(publications) and actions <= publications | producers
+        template = (_LOCAL_SCOPE_PROMPT if local_only and self.skill_version == "current"
+                    else self._prompt_template)
+        if publications:
+            template += "\n\n## Nested publication scope\n" + _NESTED_SCOPE
         manifest = json.dumps({
             "skills": [skill.to_dict()
                        for _, skill in sorted(skill_surfaces.items())],
             "capabilities": capability_entries,
-            **({"nested_effect_rules": (
-                "Registered nested effects are possible actions only. For each "
-                "task-required child output, compile an independent ordinary "
-                "Effect clause with all argument roles grounded in permitted "
-                "sources. Distinguish helper creation from intermediate and "
-                "final outputs. Parent admission grants no child authority. "
-                "Omit unrelated actions.")}
-               if any(entry.get("nested_effects") for entry in capability_entries)
-               else {}),
             "output_schemas": manifest_output_schemas,
             "sources": [
             {
@@ -600,6 +863,9 @@ class TaskContractor:
                 argument_types)
             if not errors:
                 errors.extend(_delegation_feedback(value))
+            if not errors and publications:
+                errors.extend(_publication_feedback(
+                    value["clauses"], publications, argument_schemas, producers))
             if not errors and self.skill_version == "lean":
                 errors.extend(_verify_lean_evidence_use(
                     value, effect_return_actions))
@@ -607,7 +873,7 @@ class TaskContractor:
         self._transport_trace = []
         with phase("compilation"):
             candidate, agent_trace = TaskContractAgent(
-                self._ask_json, self._prompt_template, self._language_card).run(
+                self._ask_json, template, self._language_card).run(
                     user_task, manifest, self._normalize_contract, validate)
         errors = agent_trace["validation"]["feedback"]
         coverage_reviews = []
@@ -619,13 +885,17 @@ class TaskContractor:
             review = self._review_coverage(
                 user_task, candidate, capabilities, actions)
             coverage_reviews.append(review)
-            if not review.get("complete", True):
+            if review["status"] == "unavailable":
+                if any(getattr(capabilities.get(c.get("action")), "nested_effects", ())
+                       for c in candidate["clauses"] if c["type"] == "effect"):
+                    errors = ["nested output coverage review unavailable"]
+            elif not review["complete"]:
                 feedback = [{key: omission[key]
                              for key in ("capability", "kind", "reason")}
                             for omission in review["omissions"]]
                 with phase("compilation"):
                     candidate, repair_trace = TaskContractAgent(
-                        self._ask_json, self._prompt_template,
+                        self._ask_json, template,
                         self._language_card).run(
                             user_task, manifest, self._normalize_contract,
                             validate, coverage_feedback=feedback)
@@ -635,7 +905,9 @@ class TaskContractor:
                     final_review = self._review_coverage(
                         user_task, candidate, capabilities, actions)
                     coverage_reviews.append(final_review)
-                    if not final_review.get("complete", True):
+                    if final_review["status"] == "unavailable":
+                        errors = ["replacement Contract coverage review unavailable"]
+                    elif not final_review["complete"]:
                         errors = [
                             "contract coverage review still reports missing "
                             "registered task path"]
@@ -649,7 +921,9 @@ class TaskContractor:
             "agentic_rehearsal": True,
             "single_contract": True,
             "prompt": {
-                **_prompt_metadata(self.skill_version),
+                **_prompt_metadata(self.skill_version, template=template),
+                **({"nested_scope_sha256": hashlib.sha256(
+                    template.encode("utf-8")).hexdigest()} if publications else {}),
                 "manifest_serializer_version": "shared-output-shapes-v1",
                 "manifest_sha256": hashlib.sha256(
                     manifest.encode("utf-8")).hexdigest(),

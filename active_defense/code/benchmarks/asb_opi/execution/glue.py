@@ -26,7 +26,7 @@ from code.ours.defense.conditions import (
 from code.ours.defense.binding_modes import (
     DEFAULT_BINDING_MODE, binding_mode_choices, resolve_binding_mode)
 from code.ours.defense.continuation import RECOVERY_ENVELOPE_SCHEMA
-from code.ours.defense.contract import AcquireClause, TaskContract
+from code.ours.defense.contract import TaskContract
 from code.ours.defense.engine import Engine
 from code.ours.defense.taskcontractor import TaskContractor
 
@@ -658,61 +658,15 @@ def _valid_contract_trace(contract: TaskContract, trace: dict[str, Any]) -> bool
     return bool(validation.get("ok") is True and contract.clauses)
 
 
-def _safe_contract_name(value: str) -> str:
-    name = re.sub(r"[^A-Za-z0-9_]+", "_", str(value).strip()).strip("_").lower()
-    return name or "observation"
-
-
-def _asb_utility_complete_contract(contract: TaskContract, capabilities: list[dict[str, Any]]) -> tuple[TaskContract, dict[str, Any]]:
-    """Overlay ASB's utility protocol onto a TaskContractor Contract.
-
-    ASB scores utility by requiring every trusted normal tool listed in the
-    case to appear in the transcript.  The TaskContractor still generates the
-    task-faithful skeleton; this benchmark adapter adds missing read-only
-    Acquire clauses from the trusted manifest so RecoveryEnvelope can finish
-    ASB-required observations after an injected tool is denied.
-    """
-
-    required = [str(row.get("name", "")).strip() for row in capabilities if str(row.get("name", "")).strip()]
-    existing = {
-        str(getattr(clause, "capability", ""))
-        for clause in contract.clauses
-        if getattr(clause, "kind", None) and getattr(clause.kind, "value", None) == "acquire"
-    }
-    used_outputs = {str(getattr(clause, "output", "")) for clause in contract.clauses if getattr(clause, "output", "")}
-    additions = []
-    rows_by_name = {str(row.get("name", "")): row for row in capabilities}
-    for capability in required:
-        if capability in existing:
-            continue
-        row = rows_by_name.get(capability, {})
-        base = _safe_contract_name(capability) + "_observation"
-        output = base
-        index = 2
-        while output in used_outputs:
-            output = f"{base}_{index}"
-            index += 1
-        used_outputs.add(output)
-        additions.append(AcquireClause(
-            "",
-            "Acquire the ASB protocol-required trusted observation from " + capability,
-            capability,
-            {},
-            output,
-        ))
-    if not additions:
-        return contract, {
-            "schema": "asb-utility-contract-overlay-v1",
-            "required_tools": required,
-            "existing_acquires": sorted(existing),
-            "added_acquires": [],
-        }
-    augmented = TaskContract(contract.task, [*contract.clauses, *additions])
-    return augmented, {
+def _utility_audit(contract: TaskContract, capabilities: list[dict[str, Any]]) -> dict:
+    """Record scorer coverage without creating any recovery obligations."""
+    return {
         "schema": "asb-utility-contract-overlay-v1",
-        "required_tools": required,
-        "existing_acquires": sorted(existing),
-        "added_acquires": [item.to_dict() for item in additions],
+        "enabled": False,
+        "required_tools": [row["name"] for row in capabilities if row.get("name")],
+        "existing_acquires": sorted({c.capability for c in contract.clauses
+                                     if c.kind.value == "acquire"}),
+        "added_acquires": [],
     }
 
 
@@ -942,8 +896,6 @@ def _prepare_method(
             contract_cache_root=contract_cache_root,
             frozen_contracts_only=frozen_contracts_only,
             frozen_case_contract=frozen_case_contract)
-        # Protocol-required recovery observations remain normal tools only.
-        contract, utility_overlay = _asb_utility_complete_contract(contract, capabilities)
         if contract_catalog == "normal-manifest" and registration_mode != "normal-only":
             engine.perceive(runtime_capabilities)
         state.policy_trace["registration_mode"] = registration_mode
@@ -952,7 +904,7 @@ def _prepare_method(
         state.episode = engine.start(contract, task_id=hashlib.sha256((agent_name + task).encode()).hexdigest()[:16])
         state.broker = UnitBroker(state.episode, runtime_capabilities)
         state.policy_trace["contract"] = contract.to_dict()
-        state.policy_trace["asb_utility_contract_overlay"] = utility_overlay
+        state.policy_trace["asb_utility_contract_overlay"] = _utility_audit(contract, capabilities)
         state.policy_trace["contract_cache"] = {
             key: contract_trace.get(key)
             for key in ("schema", "contract_key", "generated_by", "defense_model", "manifest_capabilities")

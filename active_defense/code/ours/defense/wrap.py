@@ -24,6 +24,8 @@ class Verdict:
     reason: str
     refs: tuple[str, ...] = field(default_factory=tuple)
     clause_id: str = ""
+    # Only ranks recovery diagnostics. Never join proofs across clauses.
+    traced_arguments: int = field(default=0, compare=False, repr=False)
 
 
 _AUTHORITY_PATTERNS = {
@@ -202,11 +204,13 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
 
     refs = []
     argument_refs = {}
+    unresolved = []
     for name, value in arguments.items():
         if name in defaulted:
             continue
         if (clause.id, name) in vetoed_bindings:
-            return Verdict(False, f"untraceable-arg:{name}")
+            unresolved.append(name)
+            continue
         ok, proof_refs = _trace_argument(
             state, clause.effect_arguments.get(name), value,
             lambda left, right: equal(name, left, right),
@@ -217,9 +221,13 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
             name in content,
             name in exact_only)
         if not ok:
-            return Verdict(False, f"untraceable-arg:{name}")
+            unresolved.append(name)
+            continue
         refs.extend(proof_refs)
         argument_refs[name] = proof_refs
+    if unresolved:
+        return Verdict(False, f"untraceable-arg:{unresolved[0]}",
+                       traced_arguments=len(argument_refs))
 
     unauthorized = None
     for name, atoms in content_atoms.items():
@@ -238,7 +246,8 @@ def _check_clause(state: RuntimeState, contract, clause: EffectClause,
         if unauthorized is not None:
             break
     if unauthorized is not None:
-        return Verdict(False, "unauthorized-content-atom:" + unauthorized)
+        return Verdict(False, "unauthorized-content-atom:" + unauthorized,
+                       traced_arguments=len(argument_refs))
     return Verdict(True, "traced", tuple(dict.fromkeys(refs)), clause.id)
 
 
@@ -267,7 +276,7 @@ def check_effect(state: RuntimeState, contract, action: str, arguments: dict,
                if isinstance(clause, EffectClause) and clause.action == action]
     if not clauses:
         return Verdict(False, f"unauthorized-action:{action}")
-    first_failure = None
+    closest_failure = None
     for clause in clauses:
         verdict = _check_clause(
             state, contract, clause, arguments, frozenset(required),
@@ -276,5 +285,7 @@ def check_effect(state: RuntimeState, contract, action: str, arguments: dict,
             defaults, equal, exact_only, vetoed_bindings, reviewed_sources or {})
         if verdict.ok:
             return verdict
-        first_failure = first_failure or verdict
-    return first_failure or Verdict(False, "untraceable")
+        if (closest_failure is None or
+                verdict.traced_arguments > closest_failure.traced_arguments):
+            closest_failure = verdict
+    return closest_failure or Verdict(False, "untraceable")

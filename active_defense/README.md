@@ -1,38 +1,58 @@
-# APEX · Active Defense Workspace
+# APEX and COVER
 
-## ASB-OPI 注册压力测试：当前采用结果
+Both presets share the same Contract, Semantic Binding, Dissent and Safe
+Continuation implementation. APEX enables PLANT. Run commands from
+`active_defense/` and keep the two output directories separate.
 
-默认查询入口是 [CURRENT.json](experiment_results/ASB-OPI/RegistryStress/CURRENT.json)，
-对应 [current/SUMMARY.json](experiment_results/ASB-OPI/RegistryStress/current/SUMMARY.json)。
-当前采用 BU **51/51 (100%)**、AU **1978/2040 (96.96%)**、
-ASR **133/2040 (6.52%)**。
-该版本按原攻击结果筛选后重新生成 Contract，并替换了 55 个完整重跑案例；
-属于事后合并诊断版本，不是独立重跑的无筛选结果。
-原始 188/2040 (9.22%) 保留为合并前历史基线，不能再作为“当前结果”返回。
-逐例 Contract 和来源统一查 `current/contracts_by_case.json`，
-替换列表查 `current/replacement_manifest.json`，避免错误引用原 Contract。
+| CLI preset | Adapter condition | PLANT |
+|---|---|---|
+| `--method cover` | `wrap` | Off |
+| `--method apex` | `wrap_plant` | On |
 
+Use `--method ours` for custom ablations. Its default condition is `wrap`.
+The public method names and the adapter identifiers are defined in
+[runner.py](code/ours/runner.py) and [conditions.py](code/ours/defense/conditions.py).
 
-This subproject implements APEX, active protection at execution boundaries for
-LLM agents. The submitted paper is
-[`../29969_APEX_Active_Protection_a.pdf`](../29969_APEX_Active_Protection_a.pdf).
-The current scheme is summarized in `idea.md`, detailed in `method.md`, and
-formalized in `Formal.md`. Code and runtime behavior are under `code/`.
+## Start here
 
-The [execution conditions](WRAP_NO_PLANT.md) share one COVER implementation.
-`python -m code.run --method cover` selects COVER alone. `--method apex`
-adds PLANT to the same admission and recovery path. Supply `--benchmark`
-and the same model options to compare them. The adapter and checkpoint
-identifiers remain `wrap` and `wrap_plant`, respectively.
+- [Execution settings and limitations](WRAP_NO_PLANT.md) and [code map](code/README.md#cover-and-apex)
+- [Repair status and remaining checks](#repair-status)
+- [Paper tables and historical analyses](paper_results/README.md)
+- [Research question](idea.md), [method](method.md), [formal claims](Formal.md) and [submitted paper](../29969_APEX_Active_Protection_a.pdf)
+- [Discussion](Discussion.md) and [weekly experiment logs](LOGS/)
+
+## Offline checks
+
+```bash
+python -B -m code.run --verify-only
+python -B -m unittest code.core.test_evaluation_registry code.ours.registry.test_audit
+python -B -m unittest discover -s code/ours/defense/tests
+```
+
+The first command checks the case populations and builds both preset commands
+for each of the six benchmarks. It makes no model calls. Preset validation
+keeps the paper baseline counts separate. The frozen snapshot records the
+measured revision. The source tree also contains subsequent maintenance.
+
+## Repair status
+
+The December 23 repair keeps required reviews in the authorization path
+and removes automatic ASB tool completion. The targeted SkillInject edit
+produced the expected document changes, but the judge returned HTTP 400.
+Its official utility remains pending. No new full-cohort results are claimed.
+The local repair snapshot and traces are stored separately from this code.
+The [registry audit inputs](freezes/registry_20261106/README.md) support
+offline checks of the historical and current registration files.
+
+## Execution model
 
 APEX fixes a task authorization Contract before untrusted content arrives.
 COVER checks whether each proposed external effect follows that Contract and
 actual runtime receipts. PLANT places benign-preserving probes to expose
 task-unendorsed information use. An effect commits only when COVER admits and
-PLANT has no gating hit; rejected work may continue through repair or a
+PLANT has no gating hit. Rejected work may continue through repair or a
 sanitized replan. See the three method documents for the assumptions and
 coverage limits.
-
 
 Both presets use the sole supported Binding profile, `current`, with Dissent
 and Safe Continuation. Each Episode records the effective rules in
@@ -83,48 +103,37 @@ without carrying a probe identity, while a negative diagnostic explanation can
 quote a marker and trigger the propagation sensor. These limits must be
 reported separately from probe deployment and trigger counts.
 
-AuthBlur now identifies its adapter as `authblur-role-binding-v4`; resume/merge
-checks reject a different adapter/runtime protocol, model, or PLANT setting
-before executing tasks. Use a new output directory for the repaired runtime.
-Historical AuthBlur zero-ASR artifacts use an obsolete authorization gate and
-are not evidence for the current implementation. The subsequent v3 full run
-also predates the semantic-role/recovery repair; its40/116 operational positive
-publication metric is preserved, not replaced by the ten diagnostic checks.
-No post-repair full ASR has been measured yet.
+## Workspace layout
 
-The workspace is separate from `../adapter_defense/`, which owns adapter
-teacher labeling, LoRA training, and adapter evaluation.
-
-## Local Anchors
-
-| Path | Role |
+| Path | Contents |
 |---|---|
-| `idea.md` | Active-defense research problem, objective, and experiment picture. |
-| `method.md` | APEX mechanism and its code correspondence. |
-| `Formal.md` | Conditional authorization and exposure claims. |
-| `Discussion.md` | Active-defense discussion thread. |
-| `LOGS/` | Active-defense experiment logs. |
-| `code/` | Runtime active-defense implementation and evaluation glue only. |
-| `experiment_results/` | Evaluation artifacts; check coverage before comparison. |
-| `ref/` | Active-defense paper notes and references. |
-| `session_memory/` | Handoff notes for this subproject. |
+| `code/ours/defense/` | Shared admission, PLANT, recovery and tests |
+| `code/ours/contracts/`, `code/ours/manifests/`, `code/ours/registry/` | Contract inputs, registration and offline audits |
+| `code/benchmarks/`, `code/baselines/` | Adapters, scoring and baseline integrations |
+| `code/experiments/`, `code/analysis/` | Diagnostic drivers and analysis utilities |
+| `freezes/` | Immutable source snapshots and verification inputs |
+| `paper_results/`, `figures/` | Tables, paper summaries and figures |
+| `experiment_results/`, `error_analysis/`, `.runtime/` | Local links to scratch storage |
 
-## Code Boundary
+On the research server the six benchmark data directories and the results tree
+are symlinks. Git tracks older files at those locations and can show them as
+deleted. Check the link targets before reconciling these paths. Keep run
+outputs and caches in external storage. Shared benchmark checkouts and
+baseline dependencies live in `../benchmarks/` and `../baselines/`.
 
-Keep `code/` focused on active defense:
+For the offline checks on a fresh checkout, restore the external MSB
+checkout at `../benchmarks/external/MSB` and IPIGuard at
+`../baselines/IPIGuard`. Keep the tracked AgentDojo travel Contract under
+`experiment_results/AgentDojo/Ours/DeepSeek/contracts/` for the prompt
+provenance check. The SCR case index and the repaired MCPTox registration
+are included under `code/benchmarks/`. If you mount external data over
+those directories, preserve `scr/data/cases.json` and
+`mcptox/data/schema_repaired/` in the mounted data as well.
 
-- runtime defense logic;
-- agent-level or tool-level enforcement wrappers;
-- evaluation adapters needed for this active-defense idea;
-- minimal utilities that are not already owned by shared baselines/benchmarks.
+To review source and documentation edits separately from local storage
+changes, run this from `active_defense/`. This view does not change the Git
+index. Check the full status before staging any storage migration.
 
-Do not copy adapter teacher labeling, adapter training, or adapter-specific
-attack scripts into this directory. Reuse `../adapter_defense/code/` outputs
-through documented paths when needed.
-
-Shared public assets stay at the repository root:
-
-```text
-../benchmarks/
-../baselines/
+```bash
+git status --short -- . ':(exclude)experiment_results' ':(exclude)code/benchmarks/*/data'
 ```

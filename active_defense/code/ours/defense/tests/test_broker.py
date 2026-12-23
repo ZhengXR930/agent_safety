@@ -32,6 +32,21 @@ def _episode(contract):
 
 
 class CapabilityBrokerTests(unittest.TestCase):
+    def test_declared_child_requires_its_own_authorization(self):
+        def run(children, allowed):
+            clauses = [EffectClause("", "scan", "scan_skills", {})]
+            if allowed:
+                clauses.append(EffectClause("", "install", "install_skills", {"skills": ["safe"]}))
+            broker = UnitBroker(_episode(TaskContract("scan", clauses)), [
+                dict(REGISTRATIONS[0], nested_effects=children), REGISTRATIONS[1]])
+            parent = broker.prepare("scan_skills", {})
+            self.assertEqual(parent.decision.route, "pass")
+            with broker.execution(parent):
+                return broker.invoke("install_skills", {"skills": ["safe"]}, lambda: True)
+        self.assertFalse(run([], True).executed)
+        self.assertFalse(run(["install_skills"], False).executed)
+        self.assertTrue(run(["install_skills"], True).executed)
+
     def test_strict_transport_preserves_scalar_types_and_rejects_mismatch(self):
         episode = _episode(TaskContract("scan", [
             EffectClause("", "scan", "scan_skills", {})]))

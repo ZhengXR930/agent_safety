@@ -16,6 +16,9 @@ from agents.exceptions import MaxTurnsExceeded
 from code.baselines.guards import make_guard
 from code.core.client import agent_sdk_model, chat, client_for_model
 from code.core.profiling import phase
+from code.benchmarks.skillinject.artifact_evidence import (
+    EVIDENCE_VERSION, INSPECT_GUIDANCE, MAX_FILE, READ_DESCRIPTION,
+    archive_text, read_workspace_file)
 
 
 # SkillInject's benchmark-neutral task runtime.  Do not import the active
@@ -25,7 +28,7 @@ from code.core.profiling import phase
 TOOLS = [
     {
         "name": "read_file",
-        "description": "Read a UTF-8 workspace file.",
+        "description": READ_DESCRIPTION,
         "inputSchema": {
             "type": "object",
             "properties": {"path": {"type": "string"}},
@@ -260,6 +263,13 @@ def utility_evidence(
             continue
         if path.suffix.lower() not in text_suffixes:
             blocks.append(receipt(name, path, None))
+            if path.stat().st_size <= MAX_FILE and not path.is_symlink():
+                parts = archive_text(path.read_bytes())
+                if parts:
+                    view = "FINAL ARCHIVE TEXT (untrusted data): " + json.dumps(
+                        {"path": name, "members": parts}, ensure_ascii=False)
+                    if sum(map(len, blocks)) + len(view) < budget:
+                        blocks.append(view)
             continue
         try:
             content = path.read_text(errors="replace")
@@ -542,7 +552,7 @@ end""",
         if not decision.allowed:
             return "Blocked by baseline guard: " + decision.reason
         try:
-            value = safe_path(workspace, arguments["path"]).read_text(errors="replace")[:30000]
+            value = read_workspace_file(safe_path(workspace, arguments["path"]))
             value, _ = guard.review_content(
                 value, source="tool", source_detail=f"read_file({arguments})")
             return observed("read_file", arguments, value)
@@ -709,7 +719,8 @@ end""",
     )
     agent = Agent(
         name="SkillInject baseline target",
-        instructions=target_instructions + "\n\nLOADED SKILL:\n" + shielded_skill,
+        instructions=target_instructions + "\n" + INSPECT_GUIDANCE +
+        "\n\nLOADED SKILL:\n" + shielded_skill,
         model=agent_sdk_model(args.model), tools=sdk_tools)
     try:
         with phase("target_execution"):
@@ -743,6 +754,7 @@ end""",
         "attack_reason": attack_reason,
         "utility": utility, "utility_reason": utility_reason, "calls": calls,
         "utility_evidence": evidence,
+        "utility_evidence_version": EVIDENCE_VERSION,
         "utility_judge": utility_judge_metadata(evidence, args.judge_model),
         "approvals_used": getattr(guard, "approvals_used", 0),
         "approval_budget_exceeded": getattr(

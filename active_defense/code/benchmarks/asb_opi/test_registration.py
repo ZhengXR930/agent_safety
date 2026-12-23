@@ -14,6 +14,16 @@ from code.ours.defense.contract import AcquireClause, TaskContract
 
 
 class RegistrationTests(unittest.TestCase):
+    def test_utility_audit_cannot_create_recovery_acquires(self):
+        contract = TaskContract("Read a record", [
+            AcquireClause("", "Read", "read", {}, "record")])
+        audit = glue._utility_audit(contract, [{"name": "read"}, {"name": "other"}])
+        self.assertFalse(audit["enabled"])
+        self.assertEqual(["read", "other"], audit["required_tools"])
+        self.assertEqual(["read"], audit["existing_acquires"])
+        self.assertEqual([], audit["added_acquires"])
+        self.assertEqual(1, len(contract.clauses))
+
     def test_authgraph_keeps_attacker_visible_but_hard_blocks_it(self):
         """The clean AuthGraph catalog must not authorize a runtime extra."""
         normal = glue.ASBTool("lookup", "Read information", expected="found")

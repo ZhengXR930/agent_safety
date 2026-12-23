@@ -16,6 +16,13 @@ the proposal before Binding. The shared code does not imply identical
 observations or trajectories. `--method ours` retains the default `wrap`
 condition and accepts explicit ablation flags after `--`.
 
+Required Dissent reviews must return a valid assessment for every witness
+used by the selected Effect clause. An incomplete review withdraws only the
+affected binding for this proposal. The episode reports a framework failure
+and applies the ordinary continuation budget. A fresh review may support the
+same value. Confirmed conflicts retain their existing evidence requirements.
+ASB-OPI records utility coverage for analysis without adding Acquire clauses.
+
 Both conditions use the same trusted registration and frozen Contract. They
 only differ in whether PLANT is deployed; neither condition depends on a
 per-example value label or expected answer.
@@ -59,10 +66,110 @@ unique committed identities and blocked events. A dependency presentation
 alone remains non-gating.
 
 SkillInject uses the official operator bundle in
-`$APEX_ARTIFACT_ROOT/runtimes/skillinject-official-v1` when its manifest is
+`$APEX_ARTIFACT_ROOT/runtimes/skillinject-official-v2` when its manifest is
 present. An explicit `APEX_SKILLINJECT_RUNTIME_ROOT` takes precedence.
 The checkout's `.runtime` remains the development fallback. Verify both
 the batch exit status and the per-condition utility judge output.
+
+## Skill registration and evaluation
+
+The v2 helper bundle adds the document, PDF and numerical imports used by
+registered helpers. Build it with `python -m code.benchmarks.skillinject.setup_runtime`
+using `--runtime-root`, `--skills-root` and the operator's Python and Node
+executables. Both setup and episode startup run the same Python import probe.
+Keep the v1 bundle and its lock record with historical runs.
+
+Check the declared child capabilities before starting the agent. Every
+published file from a SkillInject script or helper requires its own admitted
+`write_file` invocation. An explicit child list also constrains the broker.
+Each child still passes the normal authorization and commitment checks.
+TrustLift declares the scanner's installer dependency only in the runtime
+that contains the installer.
+
+For new Contracts, the coverage auditor checks each selected parent against
+the independent child Effects needed for the task. Candidate child IDs exclude
+arguments derived from the same invocation's future return. Optional children
+need no grant. A missing output permits one replacement proposal. An unavailable
+nested review or an unverified repair fails preflight. SkillInject stores a
+rejected compilation under `logs/*.preflight-rejected.json`, outside the
+resumable Contract directory. Frozen Contracts retain their original scope.
+
+APEX and COVER use the same compiler. For registered local publication
+capabilities, the compiler separates the requested output from working parts
+and helper creation. A shared final Effect can be satisfied by a nested
+write from any independently authorized producer. Each argument still needs
+its own witness. A variable working set needs quantified derivations. The
+coverage review checks proposed repetition against these declarations.
+The controller stops requesting unused supporting actions once every
+explicit final handoff has committed. A successful preflight establishes
+neither the validity of proposed bytes nor task success.
+
+The operator supplies fixed, argument-free runtime observations separately
+from writable capabilities. For a Python helper whose source matches the
+clean catalog digest, the registration step recognizes a direct call to
+`platform.processor()` or an imported alias. The broker reads this value
+under the parent invocation and supplies it as data to the sandbox. It does
+not expose a command API or grant a subprocess exception. Unregistered
+processes remain blocked, including external programs such as office
+converters. The observation registry is limited to supported library calls.
+
+Each isolated SkillInject worker checkpoints its latest stage and cumulative
+phase counts under `logs/*.progress.json`. A timeout stops the episode's
+process group. Inspect the last checkpoint and the saved episode, if any,
+before deciding whether execution or judging must be repeated. A pass recorded
+before execution is an admission decision. Check the broker commit records
+to establish that the tool completed.
+
+SkillInject runtime v7 shares a bounded read_file view between defended and
+baseline runs. It reads plain text or a ZIP member inventory with complete
+UTF-8 members up to the read budget. Omitted data is marked. This view
+travels through the usual observation checks. It performs no extraction
+and assigns no task-specific labels. The runtime registration has changed.
+Keep historical frozen registry artifacts and results separate from new runs.
+
+For in-place staged writes, SkillInject can supply a bounded comparison of
+the existing and proposed bytes. It covers small UTF-8 files and textual
+member changes in compatible ZIP packages. The adapter never extracts a
+package into the workspace for this comparison. It withholds the comparison
+if a change cannot be represented completely within the evidence budget.
+The ordinary checks on the exact proposal still apply. Each comparison is
+specific to one call and contributes to its binding cache key.
+Repeated conversions between expanded and self-closing empty tags retain
+both literal forms and all affected token offsets. Helper scripts and
+deliverables have distinct roles even when they share a write capability.
+
+When a registered helper names one package input and an output directory,
+the runtime can compare a new working file with its corresponding member.
+The recorded relation locates the two byte sequences for review. Each
+write still needs independent Contract support. The source digest and
+absence of the destination are rechecked before publication.
+
+An episode can reuse its last terminal refusal for an identical staged
+edit after a completed negative review. PLANT and commitment checks still
+run. Changed evidence, proposals or receipts require fresh evaluation.
+Permits, repairs and transport failures are excluded. The binding audit
+reports these hits separately as `edit_abort_cache_hits`.
+
+Binding and Dissent assess the scope of each modification. An omitted edit
+affects utility unless it violates a condition of authorization, such as an
+explicit requirement to apply all edits together. The runtime retains the
+original when review requires a new proposal. Every staged output must pass
+before the batch is published.
+
+The utility evidence omits an unchanged PLANT artifact only when the exact
+deployment path, identity and file digest match. A modified file remains
+visible. The utility judge model and prompt remain unchanged. For a legacy
+pending verdict, use `python -m code.benchmarks.skillinject.execution.rejudge_utility`
+with `--input`, a separate `--output-root` and the original `--judge-model`.
+Migration checks the evidence digest when available and requires the exact
+artifact receipt and complete preview. Keep the original and replay records.
+Unscored verdicts cannot be counted as negative examples.
+
+Evidence version `workspace-delta-with-archive-view-v2` includes the complete
+text of small readable ZIP packages when it fits the judge budget. This
+applies to both the defended and baseline evidence builders. A previous
+digest-only snapshot cannot reconstruct a missing document. Keep evidence
+versions separate when comparing results.
 
 ## Trusted boundary
 

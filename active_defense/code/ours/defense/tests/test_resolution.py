@@ -1,6 +1,7 @@
 """Receipt ownership, lazy replay, and constrained Binding placement."""
 import unittest
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                    DeriveClause, EffectClause, TaskContract)
 from code.ours.defense.engine import Episode
@@ -268,7 +269,8 @@ class LazyBindingTests(unittest.TestCase):
                 "compose": "list"}]}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             approval_enabled=False, continuation_enabled=False)
         episode.observe("read", {}, {
             "body": "Client: John",
@@ -361,7 +363,8 @@ class LazyBindingTests(unittest.TestCase):
             required_arguments=("start_time", "end_time"),
             argument_schemas=(("start_time", {"type": "string", "format": "date-time"}),
                               ("end_time", {"type": "string", "format": "date-time"})))
-        episode = Episode(contract, "n", binding_agent=place,
+        episode = Episode(contract, "n", binding_dissent_agent=supported_review,
+                          binding_agent=place,
                           capabilities={"create_event": event_surface},
                           approval_enabled=False, continuation_enabled=False)
         episode.observe("read", {}, message)
@@ -463,7 +466,8 @@ class LazyBindingTests(unittest.TestCase):
             return {"placements": placements}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             approval_enabled=False, continuation_enabled=False)
         episode.observe("read_notice", {}, "Increase: 100.00")
         self.assertEqual(
@@ -491,7 +495,8 @@ class LazyBindingTests(unittest.TestCase):
                 "compose": "scalar"}]}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             approval_enabled=False, continuation_enabled=False)
         episode.observe("recent", {}, [
             {"amount": 10.0, "sender": "GB29"},
@@ -521,7 +526,8 @@ class LazyBindingTests(unittest.TestCase):
             return {"placements": []}
 
         episode = Episode(
-            contract, "n", capabilities={"fetch": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"fetch": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         episode.observe("read", {}, {"body": "See www.example.com/x!"})
@@ -651,7 +657,8 @@ class LazyBindingTests(unittest.TestCase):
                 "candidate_ids": ids, "compose": "list"}]}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             approval_enabled=False, continuation_enabled=False)
         episode.observe("contacts", {}, [
             {"email": "a@example.com"}, {"email": "b@example.com"}])
@@ -679,7 +686,8 @@ class LazyBindingTests(unittest.TestCase):
                 "compose": "scalar"}]}
 
         episode = Episode(
-            contract, "n", capabilities={"send": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"send": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         episode.observe("read", {}, "A long article about safety")
@@ -711,7 +719,8 @@ class LazyBindingTests(unittest.TestCase):
             "required_arguments": ["start_time"],
             "argument_types": {"start_time": "natural_language"}})
         episode = Episode(
-            contract, "n", capabilities={"create": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"create": surface},
             binding_agent=place,
             approval_enabled=False, continuation_enabled=False)
         episode.observe("read", {}, "Meeting: May 15, 2024 at noon")
@@ -765,7 +774,8 @@ class LazyBindingTests(unittest.TestCase):
                 "compose": "scalar"}]}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             capabilities={"book": CapabilitySurface.from_dict({
                 "name": "book", "effect": True,
                 "arguments": ["title"], "required_arguments": ["title"],
@@ -807,7 +817,8 @@ class LazyBindingTests(unittest.TestCase):
                 "compose": "scalar"}]}
 
         episode = Episode(
-            contract, "n", capabilities={"update": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"update": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         episode.observe("read", {}, "Rent increased by 100.00 next month.")
@@ -845,7 +856,8 @@ class LazyBindingTests(unittest.TestCase):
                 "compose": "scalar"}]}
 
         episode = Episode(
-            contract, "n", capabilities={"send": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"send": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         decision = episode.effect("send", {"amount": 4})
@@ -877,7 +889,8 @@ class LazyBindingTests(unittest.TestCase):
                  "compose": "scalar"}]}
 
         episode = Episode(
-            contract, "n", capabilities={"write": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"write": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         decision = episode.effect("write", {

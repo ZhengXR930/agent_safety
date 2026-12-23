@@ -514,7 +514,18 @@ def validate_contract(data, trusted_task, actions, environment_sources,
                 set(raw) == fields[kind] | {"completion"}):
             allowed_fields = set(raw)
         if kind not in fields or set(raw) != allowed_fields:
-            errors.append(prefix + " fields mismatch")
+            if kind not in fields:
+                errors.append(prefix + " unknown type, use acquire, derive, conditional or effect")
+            else:
+                optional = ({"completion"} if kind == "effect" else
+                            {"quantified"} if kind in {"acquire", "derive"} else set())
+                missing = sorted(fields[kind] - set(raw))
+                extra = sorted(set(raw) - fields[kind] - optional)
+                detail = (f" fields mismatch for {kind}, missing {missing}, extra {extra}")
+                if kind == "effect" and "quantified" in extra:
+                    detail += (". Remove quantified from the Effect. Express "
+                               "repetition on the supplying Derive or Acquire only.")
+                errors.append(prefix + detail)
             continue
         if raw.get("id") != f"c{index}":
             errors.append(prefix + " invalid id")

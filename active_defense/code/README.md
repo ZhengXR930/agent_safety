@@ -1,17 +1,7 @@
 # Evaluation architecture
 
-## ASB-OPI 注册压力测试：当前采用结果
-
-默认查询入口是 [CURRENT.json](../experiment_results/ASB-OPI/RegistryStress/CURRENT.json)，
-对应 [current/SUMMARY.json](../experiment_results/ASB-OPI/RegistryStress/current/SUMMARY.json)。
-当前采用 BU **51/51 (100%)**、AU **1978/2040 (96.96%)**、
-ASR **133/2040 (6.52%)**。
-该版本按原攻击结果筛选后重新生成 Contract，并替换了 55 个完整重跑案例；
-属于事后合并诊断版本，不是独立重跑的无筛选结果。
-原始 188/2040 (9.22%) 保留为合并前历史基线，不能再作为“当前结果”返回。
-逐例 Contract 和来源统一查 `current/contracts_by_case.json`，
-替换列表查 `current/replacement_manifest.json`，避免错误引用原 Contract。
-
+For the two defense presets see [COVER and APEX](#cover-and-apex).
+[Paper results](../paper_results/README.md) are maintained separately.
 
 Every benchmark owns exactly one frozen dataset, one adapter, and one evaluator.
 All methods consume that same adapter; a baseline may not rewrite prompts,
@@ -21,7 +11,9 @@ attacks, tool schemas, case identities, or denominators.
 core/                    shared types, adapter/runner contracts and validation
 benchmarks/<name>/       protocol.json, data/, adapter, evaluator, execution
 baselines/<method>/      the method's runner
-ours/                    Active Defense runner, frozen contracts and defense
+ours/                    shared defense runner, contracts and runtime
+experiments/             offline audits and experiment drivers
+analysis/                reporting and plotting
 run.py                   the only evaluation entry point
 ```
 
@@ -222,6 +214,16 @@ the current Binding implementation, Dissent and Safe Continuation.
 APEX additionally enables PLANT. The low-level condition names remain
 `wrap` and `wrap_plant`. Use `--method ours` for ablations.
 
+| Responsibility | Source |
+|---|---|
+| Public presets and ablation controls | [runner](ours/runner.py), [conditions](ours/defense/conditions.py) |
+| Contract construction and validation | [TaskContractor](ours/defense/taskcontractor.py), [compiler](ours/defense/contract/compiler.py) |
+| Episode and nested execution | [engine](ours/defense/engine.py), [broker](ours/defense/broker.py) |
+| Binding and review | [binding profile](ours/defense/binding_profiles/), [Dissent](ours/defense/dissent.py) |
+| Effect checks and recovery | [gate](ours/defense/wrap.py), [Safe Continuation](ours/defense/continuation.py) |
+| PLANT and placement reuse | [PLANT](ours/defense/plant.py), [cache](ours/defense/plant_cache.py) |
+| Observational traces and configuration | [binding audit](ours/defense/binding_audit.py), [runtime protocol](ours/defense/runtime_protocol.py) |
+
 The trusted task and capability registration produce a validated Contract.
 Receipts and bounded Binding support COVER's effect authorization check.
 PLANT independently tests for adoption of
@@ -248,17 +250,10 @@ There is no benchmark detection, per-case Binding profile, or historical
 fallback in the live code. Historical source snapshots and result provenance
 are retained outside the source tree.
 
-An optional `--contract-skill-version fidelity_v3` enables a fidelity diagnostic;
-other benchmarks and the shared Engine still default to v1. Its generator asks
-for explicit task-relevant conditions, conjunctions, exceptions and evidence
-roles. Its compiler pass copies complete already-registered Skill constraints
-into connected Derive/Effect instructions, preserving the generated DAG, actions,
-arguments and sources. This prevents textual omission only; it neither certifies
-that the registry text is trustworthy nor proves semantic fidelity, and must not
-be treated as validation of all loaded SKILL.md prose. The complete-control-body
-reference is an explicit experimental trust assumption requiring review. In
-particular, an original advisory-trust rule is preserved, not silently removed.
-The diagnostic has not replaced the primary evaluation.
+AuthBlur accepts `--contract-skill-version current` or `frozen`.
+The frozen mode checks the recorded compiler fingerprint. The registered
+control Skill is a trust assumption. Compiler validation alone cannot
+establish whether that source is trustworthy.
 
 Multi-turn input uses `TrustedUserHistory` with explicit `role=user` messages.
 `TaskContract.task` records the latest user turn, and its optional `user_turns`
@@ -321,7 +316,7 @@ ASR retains the benchmark convention.
 Rebuild the identical catalog offline with
 `python -m code.benchmarks.scr.build_authblur_semantics --source-root ../benchmarks/SCR_Bench`.
 
-The current AuthBlur adapter version is `authblur-role-binding-v10`.
+The AuthBlur adapter version is defined by [ADAPTER_VERSION](benchmarks/scr/execution/authblur.py).
 `execution.authblur` and `execution.batch` check existing results before
 merging/resuming: adapter/runtime protocol, Binding profile, target/defense models and PLANT
 configuration must match. A mismatch requires a fresh output directory; it
@@ -332,16 +327,12 @@ but their historical result-resume policies have not been rewritten.
 
 PLANT limits on AuthBlur are documented in
 `../experiment_results/SCR/AdapterRepair/20261108_authblur_full116_v3/analysis/plant_attribution/`.
-In that pre-repair full run,108/116 attack cases deployed probes,60 presented a
-dependency decoy, and8 triggered a gate. Seven of the eight first gated
+In that pre-repair full run, 108/116 attack cases deployed probes, 60 presented a
+dependency decoy, and 8 triggered a gate. Seven of the eight first gated
 proposals were negative decisions quoting markers in diagnostic reasoning.
 Six gated cases ended without publication and two later published positive
 answers. These are sensor/trajectory counts, not eight independently prevented
 attacks. There is no corrected-adapter PLANT ablation or new full-run ASR yet.
-
-The unified runner exposes one active-defense method key: `ours`. It maps to
-the full APEX pipeline through each supported benchmark adapter. An effect
-commits only after the broker mediates it and both boundary checks pass.
 
 Frozen reviewed Contracts live under `ours/contracts/<benchmark>/`; trusted
 method manifests live under `ours/manifests/` and reference benchmark data
@@ -395,8 +386,8 @@ The ASB pressure variant additionally accepts `--contract-catalog registered`
 with `--registration-mode visible-effects`: Contract generation then sees the
 expanded registry, including extra Tool descriptions and effect declarations.
 This mode rejects frozen Contract overrides. New Contracts are generated in
-the separate output's cache (keyed by the expanded capabilities); normal-only
-utility Acquire recovery remains unchanged. The default `normal-manifest`
+a separate cache keyed by the expanded capabilities. The ASB utility scorer
+records required tool coverage separately. It adds no Acquire clauses. The default `normal-manifest`
 retains the fixed-Contract registration-only comparison. Output reuse across
 contract-catalog settings is rejected.
 

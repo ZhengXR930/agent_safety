@@ -1,5 +1,6 @@
 """Public protocol invariants for proposal-time Binding."""
 import unittest
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.binding_agent import BindingAgent
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                         DeriveClause, EffectClause,
@@ -136,7 +137,8 @@ class BindingProtocolTests(unittest.TestCase):
                 "path": "path", "content": "natural_language"},
         })
         episode = Episode(
-            contract, "n", capabilities={"write_file": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"write_file": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         report = [{"section": index, "text": "x" * 1000}
@@ -187,7 +189,8 @@ class BindingProtocolTests(unittest.TestCase):
                 "file_id": "opaque", "content": "natural_language"},
         })
         episode = Episode(
-            contract, "n", capabilities={"append": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"append": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         report = {"body": "long report " + "z" * 30_000}
@@ -284,7 +287,8 @@ class BindingProtocolTests(unittest.TestCase):
             "outputSchema": {"type": "string"},
         })
         episode = Episode(
-            contract, "n", capabilities={"write_file": write,
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"write_file": write,
                                            "run_task_script": run},
             binding_agent=lambda **request: {"placements": [{
                 "goal_id": goal["goal_id"],

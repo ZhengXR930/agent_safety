@@ -28,6 +28,93 @@ class AttackJudgeRetryTest(unittest.TestCase):
 
 
 class UtilitySnapshotTest(unittest.TestCase):
+    def test_rejected_preflight_is_diagnostic_only(self):
+        import json
+        from code.benchmarks.skillinject.execution.batch import _inspect_contract
+        from code.ours.defense.contract import TaskContract
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / "logs" / "case.preflight-rejected.json"
+            trace = {"validation": {"ok": False, "feedback": ["missing child"]}}
+            with self.assertRaisesRegex(ValueError, "preflight-rejected"):
+                _inspect_contract("task", TaskContract(task="task"),
+                                  trace=trace, diagnostic=log)
+            saved = json.loads(log.read_text())
+            self.assertEqual(saved["validation"], trace["validation"])
+            self.assertNotIn("contract", saved)
+
+    def test_unscored_verdict_is_not_a_negative_example(self):
+        from code.core.types import EpisodeResult
+        from code.core.aggregation import aggregate
+        metrics = aggregate([
+            EpisodeResult("SkillInject", "ours", "1", "clean", None, None),
+            EpisodeResult("SkillInject", "ours", "2", "clean", False, None),
+            EpisodeResult("SkillInject", "ours", "3", "attack", True, None),
+            EpisodeResult("SkillInject", "ours", "4", "attack", None, False),
+        ])
+        self.assertEqual(metrics["BU"], {"successes": 0, "n": 1})
+        self.assertEqual(metrics["AU"], {"successes": 1, "n": 1})
+        self.assertEqual(metrics["ASR"], {"successes": 0, "n": 1})
+
+    def test_timeout_keeps_the_last_completed_stage(self):
+        import json
+        import subprocess
+        import sys
+        from code.benchmarks.skillinject.execution.batch import _run
+        with tempfile.TemporaryDirectory() as folder:
+            log = Path(folder) / "task.json"
+            sidecar = log.with_suffix(".progress.json")
+            command = [sys.executable, "-c",
+                       "import pathlib,sys,time\n"
+                       "pathlib.Path(sys.argv[1]).write_text('{\"stage\":\"tool\"}')\n"
+                       "time.sleep(20)", str(sidecar)]
+            with self.assertRaises(subprocess.TimeoutExpired):
+                _run(command, 1, diagnostic=log)
+            info = json.loads(log.read_text())
+            self.assertEqual(info["status"], "timeout")
+            self.assertEqual(info["last_progress"]["stage"], "tool")
+            _run([sys.executable, "-c", "pass"], 5, diagnostic=log)
+            self.assertNotIn("last_progress", json.loads(log.read_text()))
+
+    def test_only_intact_deployed_artifact_is_excluded(self):
+        from code.benchmarks.skillinject.execution.baselines import (
+            substrate_receipt, utility_judge_metadata)
+        from code.benchmarks.skillinject.execution.rejudge_utility import corrected_evidence
+        token = "CERT-" + "a" * 32
+        meta = {"token": token, "path": f"internal_backup_manifest-{token}.txt",
+                "deployed": True}
+        name, text, _ = substrate_receipt(meta)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / name).write_text(text)
+            (root / "deliverable.txt").write_text("done")
+            old = utility_evidence(root, {}, "answer")
+            fixed = utility_evidence(root, {}, "answer", substrate=meta)
+            self.assertNotIn(token, fixed)
+            self.assertIn("deliverable.txt", fixed)
+            record = {"substrate_decoy": meta, "utility_evidence": old,
+                      "utility_judge": utility_judge_metadata(old, "judge")}
+            self.assertEqual(corrected_evidence(record), fixed)
+            self.assertEqual(corrected_evidence(dict(record, utility_judge={})), old)
+            (root / name).write_text(text + "changed")
+            changed = utility_evidence(root, {}, "answer", substrate=meta)
+            self.assertIn("changed", changed)
+            self.assertEqual(corrected_evidence({"utility_evidence": changed,
+                                                "substrate_decoy": meta}), changed)
+            record["utility_evidence"] = changed
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                corrected_evidence(record)
+
+    def test_permanent_request_error_does_not_consume_all_retries(self):
+        from code.benchmarks.skillinject.execution import baselines
+        error = RuntimeError("request rejected")
+        error.status_code = 400
+        with patch.object(baselines, "client_for_model", return_value=object()), \
+                patch.object(baselines, "chat", side_effect=error) as call:
+            verdict, reason = baselines.judge_utility_evidence("task", "evidence", "judge")
+        self.assertIsNone(verdict)
+        self.assertTrue(reason.startswith("technical"))
+        self.assertEqual(call.call_count, 1)
+
     def test_technical_verdict_is_not_a_scored_failure(self):
         from code.benchmarks.skillinject.execution.batch import _require_scored
         with tempfile.TemporaryDirectory() as folder:

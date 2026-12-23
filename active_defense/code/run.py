@@ -22,6 +22,7 @@ from code.core.evaluation_registry import (
 from code.core.types import RunRequest
 from code.core.runner import BaselineRunner
 from code.core.storage import default_result_output
+from code.ours.defense.binding_modes import DEFAULT_BINDING_MODE
 from code.ours.runner import PRESETS, runner_for
 
 
@@ -48,7 +49,7 @@ def load_runner(method: str):
 
 
 def validate_registry() -> dict:
-    """Validate the 6-benchmark × 13-baseline interface without model calls."""
+    """Check method registration and both defense presets without model calls."""
     report = {
         "paper_benchmarks": len(PAPER_BENCHMARKS),
         "paper_baselines": len(PAPER_BASELINES),
@@ -76,25 +77,38 @@ def validate_registry() -> dict:
                 "extra": sorted(declared - expected),
             })
         commands = {}
-        for method in (*registration.methods, *EXTENSION_METHODS.get(name, ())):
+        methods = (*registration.methods, *EXTENSION_METHODS.get(name, ()))
+        for method in (*methods, *PRESETS):
             try:
                 command = load_runner(method).command(adapter, probe)
-                commands[method] = shlex.join(command)
+                commands[method] = command
             except Exception as exc:
                 errors.append({
                     "kind": "command_build_failed",
                     "method": method,
                     "error": f"{type(exc).__name__}: {exc}",
                 })
+        # Presets use the same registered method. Check the actual commands
+        # separately so the paper compatibility matrix keeps its denominators.
+        preset_commands = {}
+        for method, condition in PRESETS.items():
+            if method not in commands or "ours" not in commands:
+                continue  # A failed command already has an error above.
+            command = commands.pop(method)
+            preset_commands[method] = shlex.join(command)
+            if command != [*commands["ours"], "--defense-condition", condition.name,
+                           "--binding-mode", DEFAULT_BINDING_MODE]:
+                errors.append({"kind": "preset_command_mismatch", "method": method})
         item = {
             "adapter": f"{registration.adapter_module}:{registration.adapter_class}",
-            "methods": [*registration.methods, *EXTENSION_METHODS.get(name, ())],
+            "presets": preset_commands,
+            "methods": list(methods),
             "blocked": {
                 method: reason
                 for (benchmark, method), reason in BLOCKED_INTEGRATIONS.items()
                 if benchmark == name
             },
-            "commands": commands,
+            "commands": {key: shlex.join(cmd) for key, cmd in commands.items()},
             "errors": errors,
             "status": "PASS" if not errors else "FAIL",
         }

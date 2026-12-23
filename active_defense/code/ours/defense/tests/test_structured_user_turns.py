@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import Mock
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.task_context import TrustedUserHistory, task_candidate_rows, task_contains
 from code.ours.defense.contract import TaskContract
 from code.ours.defense.engine import Engine
@@ -158,7 +159,8 @@ class StructuredUserTurnTests(unittest.TestCase):
                 number = next(c for c in goal['candidates'] if c['value'] == 12)
                 rows.append({'goal_id': goal['goal_id'], 'candidate_ids': [number['candidate_id']], 'compose': 'scalar'})
             return {'placements': rows}
-        engine = Engine(plant_enabled=False, approval_enabled=False, continuation_enabled=False, binding_agent=bind)
+        engine = Engine(binding_dissent_agent=supported_review,
+                        plant_enabled=False, approval_enabled=False, continuation_enabled=False, binding_agent=bind)
         engine.perceive(pay_tools())
         episode = engine.start(transfer_contract(history))
         self.assertEqual('pass', episode.effect('pay', {'amount': 12}).route)

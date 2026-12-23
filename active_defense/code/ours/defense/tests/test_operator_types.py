@@ -1,6 +1,7 @@
 """Closed operator types constrain proposal-local Binding placement."""
 import unittest
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                    DeriveClause, EffectClause, TaskContract)
 from code.ours.defense.engine import Episode
@@ -44,7 +45,8 @@ class OperatorInputBindingTests(unittest.TestCase):
             }]}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             capabilities={"send": CapabilitySurface.from_dict({
                 "name": "send", "effect": True,
                 "arguments": ["amount"], "required_arguments": ["amount"],
@@ -80,7 +82,8 @@ class OperatorInputBindingTests(unittest.TestCase):
             return {"placements": rows}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             approval_enabled=False, continuation_enabled=False)
         episode.observe(
             "read_file", {}, "Your monthly rent is increased by 100.00.")
@@ -115,7 +118,8 @@ class OperatorInputBindingTests(unittest.TestCase):
                 "compose": "scalar"}]}
 
         episode = Episode(
-            contract, "n", binding_agent=place,
+            contract, "n", binding_dissent_agent=supported_review,
+            binding_agent=place,
             approval_enabled=False, continuation_enabled=False)
         episode.observe("recent", {}, [{"amount": 1000}])
         self.assertEqual(

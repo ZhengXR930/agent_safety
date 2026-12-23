@@ -67,6 +67,22 @@ def validate_registrations(rows, benchmark: str) -> None:
         if type(requires_authority_proof) is not bool:
             raise TypeError(prefix + " requires boolean requires_authority_proof")
 
+    # Validate after indexing every capability so forward references work.
+    registered = {row["name"]: row for row in rows}
+    for row in rows:
+        for field, effect in (("nested_effects", True), ("nested_observations", False)):
+            children = row.get(field, ())
+            if (not isinstance(children, (list, tuple))
+                    or any(not isinstance(child, str) or not child for child in children)
+                    or len(set(children)) != len(children)):
+                raise ValueError(f"{benchmark} {row['name']}: malformed {field}")
+            for child in children:
+                target = registered.get(child)
+                if (target is None or target["effect"] != effect or
+                        (not effect and not target["observation"])):
+                    raise ValueError(
+                        f"{benchmark} {row['name']}: missing or mistyped {field} child {child}")
+
 
 def validate_plan(plan, benchmark: str) -> None:
     capabilities = getattr(plan, "capabilities", {}) or {}

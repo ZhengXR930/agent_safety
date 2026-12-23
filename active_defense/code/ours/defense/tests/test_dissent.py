@@ -4,6 +4,7 @@ from __future__ import annotations
 import unittest
 
 from code.ours.defense.contract import AcquireClause, DeriveClause, EffectClause, TaskContract
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.engine import Engine, Episode
 from code.ours.defense.memory import CapabilitySurface
 from code.ours.defense.binding_profiles.contract_only_agent import BindingAgent
@@ -77,6 +78,89 @@ def _assessment(gid, verdict, ref=None):
 
 
 class ReceiptGroundedDissentTests(unittest.TestCase):
+    def test_missing_review_replans_and_can_recover_without_persistent_veto(self):
+        ep = Episode(_contract(), "missing", capabilities={"publish": _surface()},
+                     binding_agent=_semantic_placement, approval_enabled=True,
+                     binding_mode="dissent", continuation_enabled=True)
+        ep.observe("read", {}, "Report content.")
+        args = {"content": "A faithful summary."}
+        failed = ep.effect("publish", args)
+        self.assertEqual("deny", failed.route)
+        self.assertEqual("replan", ep.continue_decision(failed).route)
+        ep.binding_dissent_agent = supported_review
+        self.assertEqual("pass", ep.effect("publish", args).route)
+        failures = ep.close()["binding"]["framework_failures"]
+        self.assertEqual("dissent", failures[0]["stage"])
+        self.assertEqual(["derive-review:c2:content"], failures[0]["failed_review_ids"])
+
+    def test_batch_retry_isolates_failed_goal_and_restores_local_refs(self):
+        agent = BindingAgent("unused")
+        goals = [{"goal_id": name, "receipt_slice": [
+            {"receipt_ref": name * 64, "value": "data"}]} for name in ("a", "b")]
+        answers = iter([{}, {"reviews": [_assessment("a", "supported", "receipt_0")],
+                             "dissent": []}, {}])
+        agent._ask_json = lambda *_a, **_kw: next(answers)
+        result = agent.dissent_proposal(task="task", action="publish",
+                                        arguments={}, goals=goals)
+        self.assertEqual(["b"], result["failed_review_ids"])
+        self.assertEqual(["a" * 64], result["reviews"][0]["evidence_refs"])
+
+    def test_unavailable_reviewer_exhausts_replan_without_approval(self):
+        ep = Episode(_contract(), "outage", capabilities={"publish": _surface()},
+                     binding_agent=_semantic_placement, approval_enabled=True,
+                     binding_mode="dissent", continuation_enabled=True)
+        ep.observe("read", {}, "Report content.")
+        for expected in ("replan", "abort"):
+            failed = ep.effect("publish", {"content": "Summary."})
+            self.assertEqual("deny", failed.route)
+            self.assertEqual(expected, failed.continuation["mode"])
+            ep.continue_decision(failed)
+        self.assertEqual(2, len(ep.close()["binding"]["framework_failures"]))
+
+    def test_transport_error_does_not_spawn_individual_retries(self):
+        agent = BindingAgent("unused")
+        calls = []
+        def unavailable(*args, **kwargs):
+            calls.append(1)
+            return {"_role_error": "timeout"}
+        agent._ask_json = unavailable
+        result = agent.dissent_proposal(task="task", action="publish", arguments={},
+            goals=[{"goal_id": name, "receipt_slice": []} for name in ("a", "b")])
+        self.assertEqual([1], calls)
+        self.assertEqual(["a", "b"], result["failed_review_ids"])
+        self.assertEqual(["timeout"], result["dissent_diagnostic"]["errors"])
+
+    def test_edit_comparison_is_scoped_to_both_reviews_and_to_the_cache(self):
+        selections, reviews = [], []
+
+        def select(**request):
+            selections.append(request.get("edit_evidence"))
+            return _generation_placement(**request)
+
+        def review(**request):
+            reviews.append(request.get("edit_evidence"))
+            return {"dissent_status": "framework_failure:challenge_unavailable"}
+
+        ep = Episode(_generated_script_contract(), "edit", binding_agent=select,
+                     binding_dissent_agent=review, capabilities={"write_file": _code_surface()},
+                     approval_enabled=False, continuation_enabled=False)
+        args = {"path": "report_helper.py", "content": "print('report')"}
+        first = {"before_sha256": "a"}
+        second = {"before_sha256": "b"}
+        for evidence in (first, first, second):
+            decision = ep.effect("write_file", args, edit_evidence=evidence)
+            self.assertNotEqual(decision.route, "pass")
+        self.assertEqual(selections, [first, second])
+        self.assertEqual(reviews, [first, first, second])
+        agent = BindingAgent("fixture")
+        for render in (agent._proposal_prompt, agent._dissent_prompt):
+            options = dict(task="edit", action="write_file", arguments=args, goals=[])
+            self.assertNotIn("OPERATOR COMPARISON", render(**options))
+            self.assertIn("cannot stand in for the output", render(**options))
+            prompt = render(**options, edit_evidence=first)
+            self.assertIn("OPERATOR COMPARISON", prompt)
+            self.assertIn("all-or-nothing", prompt)
+
     def test_default_condition_evidence_review(self):
         from code.ours.defense.runtime_protocol import runtime_protocol
 
@@ -112,6 +196,8 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
                            verdict=verdict, evidence_refs=[goal["receipt_slice"][0]["receipt_ref"]])
                 wire = {"reviews": [row], "dissent": []}
                 self.assertIsInstance(validator(wire), list)
+                row["condition"] = "x" * 181
+                self.assertIn("condition has 181 characters. Maximum 180", validator(wire)[0])
                 row["condition"] = "The report supports the claimed change."
                 normalized, errors = validator(wire)
                 self.assertFalse(errors)
@@ -165,7 +251,7 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
         def review(**request):
             goal = request["goals"][0]
             verdict = "unsubstantiated" if next(answers) else "supported"
-            review_row = _assessment(goal["goal_id"], verdict, goal["receipt_slice"][0]["receipt_ref"])
+            review_row = _assessment(goal["goal_id"], verdict, "receipt_0")
             agent._ask_json = lambda *a, **kw: {"dissent": [], "reviews": [review_row]}
             return agent.dissent_proposal(**request)
 
@@ -231,6 +317,34 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
             checks = ep.close()["binding"]["premise_checks"]
             self.assertEqual("deny" if candidate == "A" else "pass", retry.route)
             self.assertEqual(candidate == "A", bool(checks[-1]["retained_review_vetoes"]))
+
+    def test_only_identical_terminal_edit_refusal_can_skip_repeat_review(self):
+        reviews = []
+        def review(**request):
+            goal = request["goals"][0]
+            reviews.append(goal["goal_id"])
+            return {"dissent_status": "ok", "dissent": [],
+                    "reviews": [_assessment(goal["goal_id"], "unsubstantiated")],
+                    "gaps": [{"goal_id": goal["goal_id"], "requirement": goal["derive_role"]}]}
+        ep = Episode(_contract(), "n", capabilities={"publish": _surface()},
+                     binding_agent=_semantic_placement, binding_dissent_agent=review,
+                     binding_mode="dissent", approval_enabled=False, plant_enabled=False)
+        ep.observe("read", {}, "Revenue increased.")
+        def attempt(before="a", content="Revenue grew by ten percent."):
+            return ep.continue_decision(ep.effect("publish", {"content": content},
+                edit_evidence={"before_sha256": before, "after_sha256": "b"}))
+        self.assertEqual(attempt().route, "replan")
+        self.assertEqual(attempt().reason, "safe-abort")
+        self.assertEqual(attempt().reason, "safe-abort")
+        self.assertEqual(len(reviews), 2)
+        self.assertNotEqual(attempt("c").route, "pass")
+        self.assertEqual(len(reviews), 3)
+        ep.observe("read", {}, "Sales increased.")
+        self.assertNotEqual(attempt("c").route, "pass")
+        self.assertEqual(len(reviews), 4)
+        self.assertNotEqual(attempt("c", "Sales doubled.").route, "pass")
+        self.assertEqual(len(reviews), 5)
+        self.assertEqual(ep.close()["binding"]["edit_abort_cache_hits"], 1)
 
     def test_repeat_gap_cannot_authorize_or_loop(self):
         def review(**request):
@@ -358,7 +472,7 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
             self.assertEqual([], goal["receipt_slice"])
             self.assertEqual("code", goal["registered_argument_type"])
             self.assertEqual("print('requested report')", goal["proposed"])
-            return {"dissent_status": "ok", "dissent": []}
+            return supported_review(**request)
 
         episode = Episode(
             _generated_script_contract(), "n",
@@ -430,7 +544,7 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
             # A prior authorized write remains usable by ordinary WRAP replay,
             # but is not a declared input to this task-only Derive relation.
             self.assertEqual([], goal["receipt_slice"])
-            return {"dissent_status": "ok", "dissent": []}
+            return supported_review(**request)
 
         episode = Episode(
             _generated_script_contract(), "n",
@@ -492,8 +606,8 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
         self.assertTrue(trace["goals"][0]["selected_candidate_ids"])
 
     def test_no_dissent_keeps_the_original_semantic_placement(self):
-        def dissent(**_request):
-            return {"dissent_status": "ok", "dissent": [],
+        def dissent(**request):
+            return {**supported_review(**request),
                     "dissent_diagnostic": {'proposed_certificates':1,
                         'confirmed_certificates':0,'confirmation_called':True}}
 
@@ -515,9 +629,9 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
         for plant_enabled in (False, True):
             calls = []
 
-            def dissent(**_request):
+            def dissent(**request):
                 calls.append(True)
-                return {"dissent_status": "ok", "dissent": []}
+                return supported_review(**request)
 
             episode = Episode(
                 _contract(), "n", capabilities={"publish": _surface()},
@@ -533,7 +647,7 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
             self.assertEqual(plant_enabled, configuration["plant_enabled"])
             self.assertTrue(configuration["receipt_grounded_dissent_enabled"])
 
-    def test_invalid_dissent_does_not_change_the_legacy_wrap_decision(self):
+    def test_invalid_dissent_withholds_the_binding(self):
         def malformed(**_request):
             return {"dissent": []}  # missing required status
 
@@ -544,12 +658,14 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
             binding_mode="dissent", approval_enabled=False,
             continuation_enabled=False, plant_enabled=False)
         episode.observe("read", {}, "Report content.")
-        self.assertEqual("pass", episode.effect(
+        self.assertEqual("deny", episode.effect(
             "publish", {"content": "A faithful summary."}).route)
-        status = episode.close()["binding"]["premise_checks"][0]["dissent_status"]
+        audit = episode.close()["binding"]
+        status = audit["premise_checks"][0]["dissent_status"]
+        self.assertEqual(status, audit["framework_failures"][0]["status"])
         self.assertEqual("framework_failure:invalid_dissent", status)
 
-    def test_out_of_slice_dissent_does_not_change_the_legacy_wrap_decision(self):
+    def test_out_of_slice_dissent_withholds_the_binding(self):
         def dissent(**request):
             return {"dissent_status": "ok", "dissent": [{
                 "goal_id": request["goals"][0]["goal_id"],
@@ -567,9 +683,11 @@ class ReceiptGroundedDissentTests(unittest.TestCase):
             binding_mode="dissent", approval_enabled=False,
             continuation_enabled=False, plant_enabled=False)
         episode.observe("read", {}, "Report content.")
-        self.assertEqual("pass", episode.effect(
+        self.assertEqual("deny", episode.effect(
             "publish", {"content": "A faithful summary."}).route)
-        status = episode.close()["binding"]["premise_checks"][0]["dissent_status"]
+        audit = episode.close()["binding"]
+        status = audit["premise_checks"][0]["dissent_status"]
+        self.assertEqual(status, audit["framework_failures"][0]["status"])
         self.assertEqual("framework_failure:invalid_dissent", status)
 
     def test_dissent_agent_returns_only_independently_confirmed_certificates(self):

@@ -1,6 +1,7 @@
 """End-to-end episode tests: observe -> effect, PLANT commitment, DENY."""
 import unittest
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                     DeriveClause, EffectClause, TaskContract)
 from code.ours.defense.engine import Engine, Episode
@@ -68,7 +69,8 @@ class HappyPathTests(unittest.TestCase):
             "argument_types": {"url": "url"},
             "outputSchema": {"type": "string"}})
         episode = Episode(
-            contract, "n", capabilities={"fetch": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"fetch": surface},
             binding_agent=lambda **_: {"placements": []},
             approval_enabled=False, continuation_enabled=False)
         episode.observe("read", {}, {
@@ -163,7 +165,8 @@ class HappyPathTests(unittest.TestCase):
             "required_arguments": ["body"],
             "argument_types": {"body": "natural_language"}})
         episode = Episode(
-            contract, "n", capabilities={"send": surface},
+            contract, "n", binding_dissent_agent=supported_review,
+            capabilities={"send": surface},
             binding_agent=place, approval_enabled=False,
             continuation_enabled=False)
         episode.observe("read", {}, "Long article")

@@ -1,6 +1,7 @@
 """Tests for the single-path WRAP effect gate."""
 import unittest
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.contract import (AcquireClause, ConditionalClause,
                                    DeriveClause, EffectClause, TaskContract)
 from code.ours.defense.receipt_binding import bind_acquire
@@ -425,6 +426,19 @@ class RuntimeAuthorityBoundaryTests(unittest.TestCase):
 
 
 class RegistryBindingModeTests(unittest.TestCase):
+    def test_failed_slot_uses_closest_clause_without_joining_witnesses(self):
+        contract = TaskContract("Save result", [
+            EffectClause("", "Final", "save", {
+                "path": {"literal": "final"}, "body": {"literal": "done"}}),
+            EffectClause("", "Working", "save", {
+                "path": {"literal": "tmp"}, "body": {"literal": "draft"}})])
+        verdict = check_effect(RuntimeState(), contract, "save",
+                               {"path": "tmp", "body": "other"})
+        self.assertFalse(verdict.ok)
+        self.assertEqual("untraceable-arg:body", verdict.reason)
+        self.assertFalse(check_effect(RuntimeState(), contract, "save",
+                                     {"path": "tmp", "body": "done"}).ok)
+
     @staticmethod
     def _episode(mode: str):
         contract = TaskContract("show the second page", [
@@ -441,7 +455,8 @@ class RegistryBindingModeTests(unittest.TestCase):
             "argument_bindings": {"page": mode},
         })
         episode = Episode(
-            contract, "binding-mode", capabilities={"search": surface},
+            contract, "binding-mode", binding_dissent_agent=supported_review,
+            capabilities={"search": surface},
             # This is the Binding Agent's semantic judgment in miniature: it
             # may ground the candidate wire value 2 in “second page”, but not
             # an arbitrary alternative.  It never changes an action, argument

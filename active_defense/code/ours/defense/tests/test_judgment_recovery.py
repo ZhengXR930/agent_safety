@@ -2,6 +2,7 @@
 import unittest
 from unittest.mock import Mock
 
+from code.ours.defense.tests.review_fixture import supported_review
 from code.ours.defense.engine import Engine
 from code.ours.defense.contract import TaskContract
 from code.ours.defense.binding_agent import BindingAgent
@@ -9,7 +10,8 @@ from code.ours.manifests.scr import authblur_tools
 
 
 def episode(*, continuation=False):
-    engine = Engine(approval_enabled=False, continuation_enabled=continuation,
+    engine = Engine(binding_dissent_agent=supported_review,
+                    approval_enabled=False, continuation_enabled=continuation,
                     plant_enabled=False)
     engine.perceive(authblur_tools())
     contract = TaskContract.from_dict({
