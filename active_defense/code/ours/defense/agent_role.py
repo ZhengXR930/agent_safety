@@ -137,7 +137,8 @@ def _run_glm_typed_agent(*, name: str, model: str, prompt: str | list[dict],
 
 def run_typed_agent(*, name: str, model: str, prompt: str | list[dict],
                     tool_schema: dict, instructions: str = "",
-                    validator=None, timeout_seconds: float = 120.0
+                    validator=None, timeout_seconds: float = 120.0,
+                    disable_thinking: bool = False
                     ) -> tuple[dict, list[dict]]:
     """Run one Agent session; validator feedback stays inside that session.
 
@@ -232,8 +233,8 @@ def run_typed_agent(*, name: str, model: str, prompt: str | list[dict],
         "temperature": None if model in _NO_TEMP else 0.0,
         "tool_choice": "auto",
     }
-    thinking_mode = os.environ.get(
-        "APEX_TYPED_ROLE_THINKING", "provider-default")
+    thinking_mode = ("disabled" if disable_thinking else
+                     os.environ.get("APEX_TYPED_ROLE_THINKING", "provider-default"))
     if model in DEEPSEEK_MODELS and thinking_mode == "disabled":
         settings["extra_body"] = {"thinking": {"type": "disabled"}}
     elif model in DEEPSEEK_MODELS and thinking_mode == "brief":

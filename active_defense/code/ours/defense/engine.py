@@ -2032,6 +2032,7 @@ class Engine:
                  contract_skill_version: str = "current",
                  wrap_enabled: bool = True,
                  plant_enabled: bool = False,
+                 compact_plant_markers: bool = False,
                  semantic_binding_enabled: bool = True,
                  binding_profile: str = DEFAULT_BINDING_PROFILE,
                  binding_mode: str = DEFAULT_BINDING_MODE):
@@ -2075,7 +2076,8 @@ class Engine:
         if self.model and self.plant_enabled and plant_agent is None:
             from code.ours.defense.plant_agent import PlantPlacementAgent
             from code.ours.defense.plant_cache import proposal_cache
-            plant_agent = PlantPlacementAgent(self.model).place
+            plant_agent = PlantPlacementAgent(
+                self.model, compact_markers=compact_plant_markers).place
             if plant_cache is None:
                 plant_cache = proposal_cache(self.model)
         self.plant_agent = plant_agent

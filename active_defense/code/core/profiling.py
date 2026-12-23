@@ -66,6 +66,8 @@ class _PhaseProfiler:
                 local["prompt_tokens"] += int(prompt_tokens)
                 local["completion_tokens"] += int(completion_tokens)
                 local["total_tokens"] += int(total_tokens)
+                local["reasoning_tokens"] += int(reasoning_tokens)
+                local["cache_hit_tokens"] += int(cache_hit_tokens)
             slot["calls"] += 1
             slot["prompt_tokens"] += int(prompt_tokens)
             slot["completion_tokens"] += int(completion_tokens)

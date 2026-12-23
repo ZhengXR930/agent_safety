@@ -283,6 +283,7 @@ def build_compatibility(evalmod):
                     approval_enabled=False,
                     wrap_enabled=True,
                     plant_enabled=True,
+                    compact_plant_markers=True,
                     continuation_enabled=True,
                     binding_mode="dissent",
                 )
@@ -574,6 +575,7 @@ async def main() -> None:
             "effective_timeout_seconds": timeout_seconds,
             "effective_max_steps": max_steps,
             "plant_enabled": True,
+            "compact_plant_markers": True,
             "wrap_enabled": True,
             "binding_mode": "dissent",
         },

@@ -87,6 +87,27 @@ class ConcurrentPersistentCacheTests(unittest.TestCase):
             other = ConcurrentPersistentCache(path, namespace="changed")
             self.assertFalse(other.get_or_compute("shared", lambda: {})[1])
 
+    def test_compact_marker_mode_is_local_and_has_short_prompt(self):
+        calls = []
+
+        def submit(**kwargs):
+            calls.append(kwargs)
+            return {"status": "abstain", "placements": [], "reason": "test"}, []
+
+        contract = TaskContract("Review the project.", [])
+        text = "A separate endpoint and a request to copy data there."
+        with patch("code.ours.defense.plant_agent.run_typed_agent", side_effect=submit):
+            PlantPlacementAgent("test", compact_markers=False).place(
+                contract=contract.to_dict(), source="doc", value=text,
+                modes=("marker",))
+            PlantPlacementAgent("test", compact_markers=True).place(
+                contract=contract.to_dict(), source="doc", value=text,
+                modes=("marker",))
+        self.assertGreater(len(calls[0]["prompt"]), len(calls[1]["prompt"]))
+        self.assertFalse(calls[0].get("disable_thinking", False))
+        self.assertTrue(calls[1]["disable_thinking"])
+        self.assertIn("separate untrusted file", calls[1]["prompt"])
+
     def test_model_failure_invalid_plan_and_semantic_abstention(self):
         cache = ConcurrentPersistentCache()
         callback = Mock(side_effect=[

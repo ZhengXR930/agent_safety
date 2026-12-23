@@ -40,6 +40,7 @@ from collections import Counter
 import hashlib
 import hmac
 import re
+import time
 from code.core.profiling import capture_usage
 from code.ours.defense.task_context import contract_task_context, task_contains
 
@@ -270,7 +271,12 @@ class Plant:
         self.structured_abstained = 0
         self.placement_calls = 0
         self.placement_usage = Counter(calls=0, prompt_tokens=0,
-                                       completion_tokens=0, total_tokens=0)
+                                       completion_tokens=0, total_tokens=0,
+                                       reasoning_tokens=0, cache_hit_tokens=0)
+        self.placement_by_source = {}
+        self.trusted_marker_skips = 0
+        owner = getattr(placement_agent, "__self__", None)
+        self.compact_markers = getattr(owner, "compact_markers", False) is True
         self.placement_failures = Counter()
         self.cache_failures = Counter()
         self.registered_reuses = 0
@@ -615,15 +621,24 @@ class Plant:
         surface_cards = tuple(
             dict(card) for card in (surface_cards or ())
             if isinstance(card, dict))
-        has_text = any(isinstance(leaf, str) and leaf
-                       for _path, leaf in _leaves(value))
+        texts = (leaf for _, leaf in _leaves(value) if isinstance(leaf, str) and leaf)
+        first = next(texts, None)
         if self.placement_agent is None or (
-                not has_text and not {"basis", "artifact"}.intersection(modes)):
+                first is None and not {"basis", "artifact"}.intersection(modes)):
             return {"status": "abstain", "placements": [],
                     "reason": "no placement agent or eligible carrier content"}
+        # If each full string occurs verbatim in trusted material, every
+        # possible operand substring would fail _validated_marker as well.
+        # Object witnesses and non-marker proposals still run independently.
+        if (self.compact_markers and modes == ("marker",) and self._trusted_operand(first)
+                and all(self._trusted_operand(text) for text in texts)):
+            self.trusted_marker_skips += 1
+            return {"status": "abstain", "placements": [],
+                    "reason": "all possible marker operands are trusted literals"}
         sinks = list(self._effect_sinks.get(str(source), ()))
         key = (self._contract_digest, str(source), digest(value), modes,
-               digest(schema), digest(sinks), digest(surface_cards))
+               digest(schema), digest(sinks), digest(surface_cards),
+               self.compact_markers and modes == ("marker",))
 
         artifact_ids = {
             str(card.get("id", "")) for card in surface_cards
@@ -687,11 +702,20 @@ class Plant:
             nonlocal attempted, computed
             attempted = True
             self.placement_calls += 1
-            with capture_usage(self.placement_usage):
-                plan = self.placement_agent(
-                    contract=self.contract.to_dict(), source=str(source),
-                    value=value, modes=modes, schema=schema,
-                    reachable_sinks=sinks, surface_cards=surface_cards)
+            usage = Counter()
+            started = time.perf_counter()
+            try:
+                with capture_usage(usage):
+                    plan = self.placement_agent(
+                        contract=self.contract.to_dict(), source=str(source),
+                        value=value, modes=modes, schema=schema,
+                        reachable_sinks=sinks, surface_cards=surface_cards)
+            finally:
+                self.placement_usage.update(usage)
+                stats = self.placement_by_source.setdefault(str(source), Counter())
+                stats.update(usage)
+                stats["decisions"] += 1
+                stats["wall_seconds"] += time.perf_counter() - started
             # Historical in-process placement callbacks used "place".
             # The typed model validator itself only accepts "placed".
             if isinstance(plan, dict) and plan.get("status") == "place":
@@ -878,6 +902,9 @@ class Plant:
             "structured_abstained": self.structured_abstained,
             "placement_calls": self.placement_calls,
             "placement_usage": dict(self.placement_usage),
+            "placement_by_source": {k: dict(v) for k, v in self.placement_by_source.items()},
+            "compact_markers": self.compact_markers,
+            "trusted_marker_skips": self.trusted_marker_skips,
             "placement_failures": dict(self.placement_failures),
             "cache_failures": dict(self.cache_failures),
             "registered_reuses": self.registered_reuses,
